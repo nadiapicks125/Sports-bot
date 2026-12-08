@@ -1,0 +1,45 @@
+name: Sports Bot
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"      # every 10 min (the bot decides if it's time to check)
+  workflow_dispatch:            # lets you run it by hand from the Actions tab
+    inputs:
+      mode:
+        description: "cloud = normal run, report = full results, recap = send recap now"
+        default: "cloud"
+
+concurrency:
+  group: sports-bot             # never two runs at once
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Load saved bets and state
+        uses: actions/cache/restore@v4
+        with:
+          path: data
+          key: botdata-${{ github.run_id }}
+          restore-keys: botdata-
+
+      - name: Run bot
+        env:
+          ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          TZ: America/Los_Angeles
+        run: |
+          mkdir -p data
+          cd data
+          python3 ../sports_ev_bot.py --${{ github.event.inputs.mode || 'cloud' }}
+
+      - name: Save bets and state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: data
+          key: botdata-${{ github.run_id }}-${{ github.run_attempt }}
