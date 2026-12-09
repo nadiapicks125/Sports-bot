@@ -1,4 +1,4 @@
-#!/usr/bin/env #!/usr/bin/env python3
+#!/usr/bin/env python3
 """
 SHARP SPORTS BOT v4 - NBA + NFL (PAPER MODE)
 
@@ -1039,6 +1039,19 @@ def cloud():
     state = load_state()
     now = datetime.now(timezone.utc)
     nxt = state.get("next_run")
+    if nxt and now < parse_t(nxt) and parse_t(nxt) - now > timedelta(hours=3):
+        # long pause = out of credits. The /sports list is FREE and reports the
+        # balance, so check whether credits came back (new key, upgrade, reset).
+        try:
+            _, left = http_json(f"{ODDS}?apiKey={ODDS_API_KEY}")
+            if left is not None and int(float(left)) >= 100:
+                print(f"Credits are back ({left}). Resuming now.")
+                notify("INFO", "Sports bot resumed", f"{int(float(left)):,} API credits available.")
+                nxt = None
+                state.pop("next_run", None)
+                save_state(state, set(state["alerted"]))
+        except Exception as e:
+            print(f"credit check failed: {e}")
     if nxt and now < parse_t(nxt):
         rows = load_rows()
         recap(rows, state, now)          # sends once a day at RECAP_HOUR
