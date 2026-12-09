@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env #!/usr/bin/env python3
 """
 SHARP SPORTS BOT v4 - NBA + NFL (PAPER MODE)
 
@@ -1056,6 +1056,12 @@ def cloud():
 
 
 if __name__ == "__main__":
+    if "--test-alert" in sys.argv:
+        if NTFY_TOPIC.startswith("PASTE"):
+            sys.exit("NTFY_TOPIC secret is missing or misspelled - alerts can't be sent.")
+        notify("INFO", "Cloud bot test", "If you see this, cloud alerts are working.")
+        print(f"Test alert sent to topic: {NTFY_TOPIC[:4]}...")
+        sys.exit(0)
     if "--cloud" in sys.argv:
         if ODDS_API_KEY.startswith("PASTE"):
             sys.exit("Missing ODDS_API_KEY secret in GitHub.")
