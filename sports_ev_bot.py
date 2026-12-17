@@ -1362,10 +1362,29 @@ def run_pass():
         print(f"\n  ?? ignored {len(suspect)} 'edges' over {MAX_REAL_EDGE:.0%} (bad data, "
               f"not real value). Run --kalshi-debug and send a screenshot.")
     hits = [h for h in hits if h["ev"] <= MAX_REAL_EDGE]
+    # ONE alert per game per bet type: Kalshi lists a ladder of lines (wins by
+    # 1.5+, 2.5+, 3.5+...) that win or lose together, so keep only the best rung.
+    best = {}
     for h in hits:
-        key = f"{h['eid']}|{h['k']}|{'kalshi' if h['tier'] == 'KALSHI' else ''}"
+        mk, _, _, player = h["k"]
+        if h["tier"] == "KALSHI":
+            h["gkey"] = f"{h['eid']}|KALSHI|{mk}|{player if mk == 'team_totals' else ''}"
+        else:
+            h["gkey"] = f"{h['eid']}|{h['k']}|"
+        if h["gkey"] not in best or h["ev"] > best[h["gkey"]]["ev"]:
+            best[h["gkey"]] = h
+    if len(best) < len(hits):
+        print(f"  (kept best line per game: {len(hits)} -> {len(best)} candidates)")
+    hits = list(best.values())
+    for h in hits:
+        key = h["gkey"]
         if key in alerted or key in new_pending:
             continue
+        if h["tier"] == "KALSHI":   # already alerted a rung of this game earlier?
+            mk = h["k"][0]
+            if any(a.startswith(f"{h['eid']}|('{mk}',") and a.endswith("|kalshi")
+                   for a in alerted):
+                continue
         count = pending.get(key, 0) + 1
         soon = (h["start"] - now) <= timedelta(minutes=CONFIRM_SKIP_MIN)
         if count >= CONFIRM_PASSES or soon:
