@@ -85,6 +85,15 @@ ALERT_BOOKS = None    # e.g. ["draftkings","fanduel"] to limit sportsbook alerts
 KALSHI_ONLY = not os.path.exists("all_books.txt")
 MAX_REAL_EDGE = 0.12  # bigger "edges" are almost always bad data -> never alerted
 
+# ---- Self-correction ("learning") ----
+# Every alert belongs to a segment (e.g. "NBA KALSHI totals model"). Once a
+# segment has LEARN_MIN measured bets, the bot checks whether the market moved
+# WITH you or AGAINST you after you bought (closing-line value). Segments that
+# keep losing to the close must show a bigger edge; clearly bad ones are paused.
+LEARN_MIN     = 25      # measured bets before a segment is judged
+LEARN_OFF_MIN = 50      # measured bets before a segment can be switched off
+LEARN_OFF_AVG = -0.02   # switched off if avg CLV is worse than -2% after 50 bets
+
 STAR_MIN_LINE = {
     "player_points": 18.5, "player_rebounds": 7.5, "player_assists": 5.5,
     "player_threes": 2.5, "player_points_rebounds_assists": 28.5,
@@ -137,7 +146,7 @@ KALSHI = "https://api.elections.kalshi.com/trade-api/v2"
 FIELDS = ["logged_at", "tier", "sport", "event_id", "game", "commence", "market",
           "name", "point", "player", "book", "odds", "fair_prob", "sharp", "ev",
           "stake", "close_fair_prob", "clv", "result", "profit", "close_at", "legs",
-          "k_entry", "k_close", "k_close_at"]
+          "k_entry", "k_close", "k_close_at", "modeled", "tags"]
 STAT = {"player_points": "PTS", "player_rebounds": "REB", "player_assists": "AST",
         "player_threes": "3PM", "player_points_rebounds_assists": "PRA",
         "player_pass_yds": "Pass Yds", "player_rush_yds": "Rush Yds",
@@ -342,6 +351,10 @@ def kalshi_contracts(kal, g, start):
             txt = (m.get("yes_sub_title") or m.get("title") or "").strip()
             low = txt.lower()
             yes, no = ask(m, "yes"), ask(m, "no")
+            # bad-data guard: YES + NO asks should total just over $1. Below that
+            # the prices are stale; far above it the market is too thin to trust.
+            if ev["kind"] != "h2h" and not (0.99 <= yes + no <= 1.15):
+                continue
             pairs = []
             if ev["kind"] == "h2h":
                 t = which_team(txt, home, away)
@@ -453,6 +466,34 @@ def fair_for(k, fair, sig):
     return prob, anchors[0][1], True
 
 
+MKT_NAME = {"h2h": "ML", "h2h_h1": "1H", "spreads": "spreads", "totals": "totals",
+            "team_totals": "team totals"}
+
+
+def seg_of(sport, tier, market, modeled=False):
+    s = (sport or "").split("_")[-1].upper()
+    m = "props" if market.startswith("player") else MKT_NAME.get(market, market)
+    return f"{s} {tier} {m}{' model' if modeled else ''}"
+
+
+def seg_row(r):
+    if r.get("market") == "combo":
+        return "COMBO"
+    return seg_of(r.get("sport", ""), r.get("tier", ""), r.get("market", ""),
+                  r.get("modeled") == "Y")
+
+
+def learned(state, seg):
+    """(extra edge required, switched_off) for a segment."""
+    L = state.get("learn", {})
+    return L.get("adjust", {}).get(seg, 0.0), seg in L.get("off", [])
+
+
+def tier_min(tier, from_sharp):
+    pen = 0 if from_sharp else NO_SHARP_PENALTY
+    return {"SOLID": SOLID_MIN_EV + pen, "STEAL": STEAL_MIN_EV + pen}.get(tier, 0.0)
+
+
 def grade(p, from_sharp, odds, move):
     ev = p * dec(odds) - 1
     pen = 0 if from_sharp else NO_SHARP_PENALTY
@@ -482,7 +523,7 @@ def label(k):
 
 # ---------------------------- alerts / log ----------------------------
 TAGS = {"SOLID": "white_check_mark", "STEAL": "rotating_light", "SHARP DOG": "dog",
-        "COMBO": "link",
+        "COMBO": "link", "BOARD": "clipboard", "DASH": "chart_with_upwards_trend",
         "KALSHI": "chart_with_upwards_trend", "RECAP": "bar_chart", "INFO": "information_source"}
 
 
@@ -702,6 +743,85 @@ def credit_line(state, now):
     return s
 
 
+def row_score(r):
+    """How the market moved after the bet. Kalshi bets use Kalshi's own price
+    (the real market); others use the sharp closing line. None = not measured."""
+    try:
+        logged, start = parse_t(r["logged_at"]), parse_t(r["commence"])
+        if r.get("k_entry") and r.get("k_close") and r.get("k_close_at"):
+            t = parse_t(r["k_close_at"])
+            if logged < t <= start:
+                return (float(r["k_close"]) - float(r["k_entry"])) / float(r["k_entry"])
+        if r.get("clv") and r.get("close_at"):
+            t = parse_t(r["close_at"])
+            if logged < t <= start:
+                return float(r["clv"])
+    except (ValueError, KeyError, ZeroDivisionError):
+        pass
+    return None
+
+
+def learn(rows, state):
+    """Re-grade every segment from scratch (so nothing snowballs) and set how
+    much extra edge each one must show. Returns a plain-English summary."""
+    segs = {}
+    for r in rows:
+        s = row_score(r)
+        if s is not None:
+            segs.setdefault(seg_row(r), []).append(s)
+    adjust, off, notes = {}, [], []
+    for seg, v in sorted(segs.items()):
+        n, avg = len(v), sum(v) / len(v)
+        if n < LEARN_MIN:
+            continue
+        if n >= LEARN_OFF_MIN and avg < LEARN_OFF_AVG:
+            off.append(seg)
+            notes.append(f"OFF {seg}: CLV {avg:+.1%} over {n} bets")
+        elif avg < -0.01:
+            adjust[seg] = 0.02
+            notes.append(f"STRICTER {seg}: CLV {avg:+.1%} over {n} -> needs +2% more edge")
+        elif avg < 0:
+            adjust[seg] = 0.01
+            notes.append(f"STRICTER {seg}: CLV {avg:+.1%} over {n} -> needs +1% more edge")
+        elif avg >= 0.01:
+            notes.append(f"WORKING {seg}: CLV {avg:+.1%} over {n}")
+    state["learn"] = {"adjust": adjust, "off": off}
+    waiting = sum(1 for v in segs.values() if len(v) < LEARN_MIN)
+    if not notes:
+        if not segs:
+            return "Learning: no measured bets yet - no changes."
+        return (f"Learning: still collecting ({waiting} segment{'s' if waiting != 1 else ''} "
+                f"under {LEARN_MIN} measured bets) - no changes yet.")
+    return "Learning:\n  " + "\n  ".join(notes)
+
+
+def segment_table(rows):
+    segs = {}
+    for r in rows:
+        s = row_score(r)
+        if s is not None:
+            segs.setdefault(seg_row(r), []).append(s)
+    out = ["By segment (CLV = did the market move your way after you bet?):"]
+    for seg, v in sorted(segs.items(), key=lambda x: -len(x[1])):
+        out.append(f"  {seg:<32} {len(v):>3} measured  avg CLV {sum(v)/len(v):+.2%}"
+                   f"  beat close {sum(x > 0 for x in v)}/{len(v)}")
+    return "\n".join(out)
+
+
+def calibration(rows):
+    """Do 60% picks win ~60%? Game-line bets only (they're the ones graded)."""
+    bins = [(0, .35), (.35, .45), (.45, .55), (.55, .65), (.65, 1.01)]
+    out = ["Calibration (fair chance vs. how often it actually won):"]
+    for lo, hi in bins:
+        g = [r for r in rows if r.get("result") in ("W", "L") and r.get("market") != "combo"
+             and r.get("fair_prob") and lo <= float(r["fair_prob"]) < hi]
+        if g:
+            exp = sum(float(r["fair_prob"]) for r in g) / len(g)
+            act = sum(r["result"] == "W" for r in g) / len(g)
+            out.append(f"  {lo:.0%}-{min(hi, 1):.0%}: expected {exp:.0%}, won {act:.0%} ({len(g)} bets)")
+    return "\n".join(out) if len(out) > 1 else "Calibration: not enough graded bets yet."
+
+
 def recap(rows, state, now, force=False):
     local = now.astimezone()
     today = local.date().isoformat()
@@ -711,21 +831,146 @@ def recap(rows, state, now, force=False):
     yday = (local - timedelta(days=1)).date()
     ylist = [r for r in rows if parse_t(r["commence"]).astimezone().date() == yday]
     msg = summarize(ylist, "Yesterday", now) + "\n\n" + summarize(rows, "All-time", now)
+    msg += "\n\n" + learn(rows, state)
     msg += "\n\n" + credit_line(state, now)
     msg += "\n\n(1st-half + props are judged by CLV only.)"
     notify("RECAP", f"Daily recap - {yday:%a %b %d}", msg)
     print(msg)
+    if local.weekday() == 0:   # Mondays: weekly dashboard
+        send_dashboard(rows, state, now)
     state["last_recap"] = today
 
 
 # ---------------------------- main pass ----------------------------
-def process_game(g, sport, cfg, kal, rows, state, now, hits, pool=None):
+# ---------------------------- situation context (free ESPN data) ----------------------------
+ESPN = {"basketball_nba": "basketball/nba", "americanfootball_nfl": "football/nfl"}
+CTX_DAYS = {"basketball_nba": 10, "americanfootball_nfl": 15}
+
+
+def nick(team):
+    return team.lower().split()[-1] if team else ""
+
+
+def espn_day(sport, day, state):
+    """Finished games on one past date (cached forever - final scores don't change)."""
+    cache = state.setdefault("espn", {})
+    key = f"{sport}|{day}"
+    if key in cache:
+        return cache[key]
+    data, _ = http_json(f"https://site.api.espn.com/apis/site/v2/sports/{ESPN[sport]}"
+                        f"/scoreboard?dates={day.replace('-', '')}")
+    games = []
+    for ev in data.get("events", []):
+        comp = (ev.get("competitions") or [{}])[0]
+        if not comp.get("status", {}).get("type", {}).get("completed"):
+            continue
+        t = {}
+        for c in comp.get("competitors", []):
+            t[c.get("homeAway")] = (c.get("team", {}).get("displayName", ""),
+                                    float(c.get("score") or 0))
+        if "home" in t and "away" in t:
+            games.append([t["home"][0], t["away"][0], t["home"][1], t["away"][1]])
+    cache[key] = games
+    if len(cache) > 60:
+        for k in sorted(cache, key=lambda x: x.split("|")[1])[:-45]:
+            del cache[k]
+    return games
+
+
+def team_context(sport, state, now):
+    """nickname -> {'ago': [days ago of each game], 'form': ['W','L',...]} newest first."""
+    if sport not in ESPN:
+        return {}
+    today = (now - timedelta(hours=5)).date()   # ESPN dates are US Eastern
+    info = {}
+    for i in range(1, CTX_DAYS[sport] + 1):
+        d = (today - timedelta(days=i)).isoformat()
+        try:
+            games = espn_day(sport, d, state)
+        except Exception as e:
+            print(f"  (context: ESPN {d} unavailable: {e})")
+            continue
+        for h, a, hs, as_ in games:
+            for team, won in ((h, hs > as_), (a, as_ > hs)):
+                t = info.setdefault(nick(team), {"ago": [], "form": []})
+                t["ago"].append(i)
+                t["form"].append("W" if won else "L")
+    return info
+
+
+def team_status(sport, team, ctx, start, now):
+    """Rest + form for one team going into this game."""
+    t = ctx.get(nick(team))
+    gap = ((start - timedelta(hours=5)).date() - (now - timedelta(hours=5)).date()).days
+    if not t or not t["ago"]:
+        return {"rest": None, "labels": [], "form": ""}
+    rest = gap + min(t["ago"]) - 1          # full days off before this game
+    labels = []
+    if sport == "basketball_nba":
+        if rest == 0:
+            labels.append("B2B")
+        if sum(1 for a in t["ago"] if gap + a <= 3) >= 2:
+            labels.append("3in4")
+        if rest >= 2:
+            labels.append("rested")
+    else:
+        if rest <= 5:
+            labels.append("short week")
+        if rest >= 12:
+            labels.append("off bye")
+    f5 = t["form"][:5]
+    w = f5.count("W")
+    if len(f5) >= 4 and w >= len(f5) - 1:
+        labels.append("hot")
+    if len(f5) >= 4 and w <= 1:
+        labels.append("cold")
+    return {"rest": rest, "labels": labels, "form": f"{w}-{len(f5) - w}" if f5 else ""}
+
+
+def game_context(g, sport, ctx, start, now):
+    """(one-line summary, {team: status}) for a game."""
+    st = {t: team_status(sport, t, ctx, start, now) for t in (g["away_team"], g["home_team"])}
+    parts = []
+    for t, s in st.items():
+        if s["rest"] is None:
+            continue
+        bits = [f"{s['rest']}d rest"] + [l for l in s["labels"] if l != "rested"]
+        if s["form"]:
+            bits.append(f"last {sum(map(int, s['form'].split('-')))} {s['form']}")
+        parts.append(f"{t.split()[-1]}: {', '.join(bits)}")
+    return " | ".join(parts), st
+
+
+def bet_tags(k, st, home, away):
+    """Tags from the bet's point of view: 'us:B2B', 'opp:hot', 'total:B2B game'..."""
+    mk, name, _, player = k
+    us = name if mk in ("h2h", "h2h_h1", "spreads") else player if mk == "team_totals" else None
+    tags = []
+    if us in st:
+        opp = away if us == home else home
+        tags += [f"us:{l}" for l in st[us]["labels"]]
+        tags += [f"opp:{l}" for l in st.get(opp, {"labels": []})["labels"]]
+        if "rested" in st[us]["labels"] and "B2B" in st.get(opp, {"labels": []})["labels"]:
+            tags.append("rest edge")
+    elif mk.startswith("totals"):
+        labs = [l for s in st.values() for l in s["labels"]]
+        if "B2B" in labs:
+            tags.append("total:B2B game")
+        if labs.count("hot") == 2:
+            tags.append("total:both hot")
+    return tags
+
+
+def process_game(g, sport, cfg, kal, rows, state, now, hits, pool=None, ctx=None, board=None):
     start = parse_t(g["commence_time"])
     fair, prices = analyze(g)
     sig = cfg.get("sigma")
     game = f"{g['away_team']} @ {g['home_team']}"
     when = start.astimezone().strftime("%a %I:%M %p")
     print(f"\n  {game}  ({when})")
+    ctxline, st = game_context(g, sport, ctx or {}, start, now)
+    if ctxline:
+        print(f"    context: {ctxline}")
     if not fair:
         print("    no lines yet")
     burst = False
@@ -750,6 +995,10 @@ def process_game(g, sport, cfg, kal, rows, state, now, hits, pool=None):
                             ev=ev, move=move)
         if not best:
             continue
+        if best["tier"]:   # apply what the bot has learned about this segment
+            adj, off = learned(state, seg_of(sport, best["tier"], k[0]))
+            if off or best["ev"] < tier_min(best["tier"], from_sharp) + adj:
+                best["tier"] = None
         mv = f"  move {move*100:+.1f}pt" if abs(move) >= 0.01 else ""
         line = (f"    {'>> ' + best['tier'] + ' ' if best['tier'] else ''}{label(k)}: "
                 f"best {fmt(best['odds'])} @ {best['book']} | fair {fmt(to_american(p))}"
@@ -759,7 +1008,8 @@ def process_game(g, sport, cfg, kal, rows, state, now, hits, pool=None):
         if best["tier"] and not KALSHI_ONLY:
             hits.append(dict(best, eid=g["id"], game=game, when=when, start=start,
                              sport=sport, commence=g["commence_time"],
-                             extra=k[0] not in ("h2h", "spreads", "totals")))
+                             extra=k[0] not in ("h2h", "spreads", "totals"),
+                             ctx=ctxline, tags=bet_tags(k, st, g["home_team"], g["away_team"])))
     if props:
         props.sort(reverse=True)
         print(f"    -- star props ({len(props)} lines) --")
@@ -779,11 +1029,15 @@ def process_game(g, sport, cfg, kal, rows, state, now, hits, pool=None):
         ev = p / cost - 1
         need = (cfg.get("model_ev", 0.04) if modeled
                 else KALSHI_MIN_EV + (0 if from_sharp else NO_SHARP_PENALTY))
-        hit = ev >= need
+        adj, off = learned(state, seg_of(sport, "KALSHI", k[0], modeled))
+        hit = ev >= need + adj and not off
         if (pool is not None and not modeled and k[0] in ("h2h", "spreads", "totals")
                 and COMBO_LEG_MIN_P <= p <= COMBO_LEG_MAX_P and ev >= -0.06):
             pool.append(dict(k=k, p=p, ev=ev, lab=lab, eid=g["id"], game=game, when=when,
                              start=start, sport=sport, commence=g["commence_time"]))
+        if board is not None and start > now:
+            board.append(dict(ev=ev, lab=lab, a=a, p=p, modeled=modeled, game=game,
+                              when=when, start=start, hit=hit))
         kshow.append((ev, f"    {'>> KALSHI ' if hit else ''}Kalshi {lab}: {a*100:.0f}c "
                           f"(+fee {cost*100:.1f}c) | fair {p*100:.1f}c"
                           f"{' (model)' if modeled else ''} | edge {ev:+.1%}"))
@@ -791,7 +1045,9 @@ def process_game(g, sport, cfg, kal, rows, state, now, hits, pool=None):
             hits.append(dict(tier="KALSHI", k=k, book="kalshi", odds=to_american(cost), p=p,
                              sharp=from_sharp, ev=ev, move=0.0, eid=g["id"], game=game,
                              when=when, start=start, sport=sport, commence=g["commence_time"],
-                             extra=k[0] == "team_totals", klabel=lab, kprice=a))
+                             extra=k[0] == "team_totals", klabel=lab, kprice=a,
+                             modeled=modeled, ctx=ctxline,
+                             tags=bet_tags(k, st, g["home_team"], g["away_team"])))
     if kshow:
         kshow.sort(reverse=True)
         print(f"    -- Kalshi ({len(kshow)} contracts priced, best shown) --")
@@ -832,6 +1088,10 @@ def fire(h, rows, now):
                 f"Fair: {fmt(to_american(h['p']))} ({h['p']:.1%}) via {src}")
     if abs(h["move"]) >= 0.01:
         body += f"\nSharp move: {h['move']*100:+.1f} pts"
+    if h.get("ctx"):
+        body += f"\nContext: {h['ctx']}"
+    if h.get("tags"):
+        body += f"\nTags: {', '.join(h['tags'])}"
     notify(h["tier"], title, body + f"\nPaper stake: ${stake}")
     rows.append({"logged_at": now.isoformat(timespec="minutes"), "tier": h["tier"],
                  "sport": h["sport"], "event_id": h["eid"], "game": h["game"],
@@ -840,7 +1100,9 @@ def fire(h, rows, now):
                  "odds": h["odds"], "fair_prob": f"{h['p']:.4f}",
                  "sharp": "Y" if h["sharp"] else "N", "ev": f"{h['ev']:.4f}", "stake": stake,
                  "close_fair_prob": f"{h['p']:.4f}", "clv": f"{h['ev']:.4f}",
-                 "k_entry": f"{h['kprice']:.2f}" if h.get("kprice") else ""})
+                 "k_entry": f"{h['kprice']:.2f}" if h.get("kprice") else "",
+                 "modeled": "Y" if h.get("modeled") else "N",
+                 "tags": ";".join(h.get("tags") or [])})
 
 
 def build_combo(pool, state, rows, now):
@@ -896,12 +1158,162 @@ def build_combo(pool, state, rows, now):
                  "legs": json.dumps([[l["sport"], l["eid"], *l["k"]] for l in legs])})
 
 
+BOARD_HOUR = 12   # local time: send the daily markets board after this hour
+
+
+def send_board(board, state, now):
+    """Once a day: the Kalshi prices closest to (or better than) fair across every
+    game today - including ones below your alert cutoff - so you can see the market."""
+    local = now.astimezone()
+    today = local.date().isoformat()
+    if local.hour < BOARD_HOUR or state.get("board_day") == today:
+        return
+    soon = [b for b in board if b["start"] - now <= timedelta(hours=12)]
+    if not soon:
+        return
+    soon.sort(key=lambda b: -b["ev"])
+    picked, per_game = [], {}
+    for b in soon:
+        if per_game.get(b["game"], 0) >= 2:
+            continue
+        per_game[b["game"]] = per_game.get(b["game"], 0) + 1
+        picked.append(b)
+        if len(picked) == 8:
+            break
+    lines = [f"{'>> ' if b['hit'] else ''}{b['lab']} {b['a']*100:.0f}c | fair {b['p']*100:.1f}c"
+             f"{' (model)' if b['modeled'] else ''} | {b['ev']:+.1%}\n   {b['game']}, {b['when']}"
+             for b in picked]
+    notify("BOARD", f"Markets board - {len(soon)} Kalshi prices checked",
+           "Closest-to-value Kalshi prices today (>> = alert-worthy):\n\n" + "\n".join(lines)
+           + "\n\nBelow-cutoff prices are info only, not bets.")
+    state["board_day"] = today
+
+
+def tag_table(rows):
+    tags = {}
+    for r in rows:
+        s = row_score(r)
+        if s is None:
+            continue
+        for t in (r.get("tags") or "").split(";"):
+            if t:
+                tags.setdefault(t, []).append(s)
+    if not tags:
+        return "By situation tag: no tagged bets measured yet."
+    out = ["By situation tag (needs 25+ bets before it means much):"]
+    for t, v in sorted(tags.items(), key=lambda x: -len(x[1])):
+        out.append(f"  {t:<18} {len(v):>3} measured  avg CLV {sum(v)/len(v):+.2%}")
+    return "\n".join(out)
+
+
+def dashboard_html(rows, state, now):
+    """One self-contained page: P/L curve + CLV by alert type, segment and situation."""
+    import html as H
+    graded = sorted([r for r in rows if r.get("result") in ("W", "L", "P")],
+                    key=lambda r: r["commence"])
+    pts, run = [0.0], 0.0
+    for r in graded:
+        run += float(r.get("profit") or 0)
+        pts.append(run)
+    w, h, pad = 640, 220, 30
+    lo, hi = min(pts + [0]), max(pts + [0])
+    span = (hi - lo) or 1
+    xy = [(pad + i * (w - 2 * pad) / max(len(pts) - 1, 1),
+           h - pad - (p - lo) * (h - 2 * pad) / span) for i, p in enumerate(pts)]
+    zero_y = h - pad - (0 - lo) * (h - 2 * pad) / span
+    color = "#2fbf71" if run >= 0 else "#e5484d"
+    chart = (f'<svg viewBox="0 0 {w} {h}" width="100%"><line x1="{pad}" x2="{w-pad}" '
+             f'y1="{zero_y:.1f}" y2="{zero_y:.1f}" stroke="#555" stroke-dasharray="4 4"/>'
+             f'<polyline fill="none" stroke="{color}" stroke-width="3" points="'
+             + " ".join(f"{x:.1f},{y:.1f}" for x, y in xy) + '"/>'
+             f'<text x="{pad}" y="18" fill="#aaa" font-size="13">${hi:+.2f}</text>'
+             f'<text x="{pad}" y="{h-8}" fill="#aaa" font-size="13">${lo:+.2f}</text></svg>')
+
+    def group(keyf):
+        g = {}
+        for r in rows:
+            for k in keyf(r):
+                g.setdefault(k, []).append(r)
+        out = []
+        for k, rs in sorted(g.items(), key=lambda x: -len(x[1])):
+            gr = [r for r in rs if r.get("result") in ("W", "L", "P")]
+            sc = [s for s in (row_score(r) for r in rs) if s is not None]
+            pl = sum(float(r.get("profit") or 0) for r in gr)
+            out.append((k, len(rs), sum(r["result"] == "W" for r in gr),
+                        sum(r["result"] == "L" for r in gr), pl,
+                        (sum(sc) / len(sc)) if sc else None, len(sc)))
+        return out
+
+    def table(title, data):
+        trs = "".join(
+            f"<tr><td>{H.escape(k)}</td><td>{n}</td><td>{wn}-{ln}</td>"
+            f"<td class='{'g' if pl >= 0 else 'r'}'>${pl:+.2f}</td>"
+            f"<td class='{'g' if (c or 0) > 0 else 'r' if c is not None else ''}'>"
+            f"{'' if c is None else f'{c:+.1%}'}</td><td>{m}</td></tr>"
+            for k, n, wn, ln, pl, c, m in data)
+        return (f"<h2>{title}</h2><table><tr><th></th><th>Alerts</th><th>W-L</th>"
+                f"<th>P/L</th><th>Avg CLV</th><th>CLV n</th></tr>{trs}</table>")
+
+    tot_pl = sum(float(r.get("profit") or 0) for r in graded)
+    wins = sum(r["result"] == "W" for r in graded)
+    losses = sum(r["result"] == "L" for r in graded)
+    sc = [s for s in (row_score(r) for r in rows) if s is not None]
+    clv = f"{sum(sc)/len(sc):+.2%}" if sc else "n/a"
+    recent = "".join(
+        f"<tr><td>{H.escape(r['commence'][5:10])}</td><td>{H.escape(r.get('tier',''))}</td>"
+        f"<td>{H.escape((r.get('player','') + ' ' + r.get('name','')).strip()[:60])} "
+        f"{H.escape(str(r.get('point','')))}</td>"
+        f"<td>{H.escape(r.get('result') or '-')}</td></tr>"
+        for r in sorted(rows, key=lambda r: r["logged_at"], reverse=True)[:15])
+    learn_txt = H.escape(learn(rows, dict(state))).replace("\n", "<br>")
+    return f"""<!DOCTYPE html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Sports bot dashboard</title>
+<style>body{{background:#0d1117;color:#e6edf3;font:15px -apple-system,system-ui,sans-serif;
+margin:0;padding:16px;max-width:760px}}h1{{font-size:22px;margin:0 0 4px}}
+h2{{font-size:16px;margin:22px 0 6px;color:#9da7b3}}.cards{{display:flex;gap:8px;flex-wrap:wrap}}
+.card{{background:#161b22;border-radius:12px;padding:10px 14px;flex:1;min-width:120px}}
+.card b{{display:block;font-size:20px}}table{{width:100%;border-collapse:collapse;font-size:13px}}
+td,th{{padding:6px 4px;border-bottom:1px solid #222;text-align:left}}.g{{color:#2fbf71}}
+.r{{color:#e5484d}}.muted{{color:#8b949e;font-size:12px}}</style></head><body>
+<h1>Sports bot dashboard</h1><div class="muted">Updated {now.astimezone():%a %b %d, %I:%M %p} - paper results</div>
+<div class="cards"><div class="card">Record<b>{wins}-{losses}</b></div>
+<div class="card">Paper P/L<b class="{'g' if tot_pl >= 0 else 'r'}">${tot_pl:+.2f}</b></div>
+<div class="card">Avg CLV<b>{clv}</b></div><div class="card">Alerts<b>{len(rows)}</b></div></div>
+<h2>Paper profit over time</h2>{chart}
+{table("By alert type", group(lambda r: [r.get("tier") or "-"]))}
+{table("By segment", group(lambda r: [seg_row(r)]))}
+{table("By situation tag", group(lambda r: [t for t in (r.get("tags") or "").split(";") if t]))}
+<h2>What the bot learned</h2><p>{learn_txt}</p>
+<h2>Latest alerts</h2><table><tr><th>Date</th><th>Type</th><th>Bet</th><th>Result</th></tr>{recent}</table>
+<p class="muted">CLV = did the price move your way after you bet. It's the best early sign of a real edge;
+W-L needs 100+ bets to mean much.</p></body></html>"""
+
+
+def send_dashboard(rows, state, now):
+    page = dashboard_html(rows, state, now).encode()
+    if NTFY_TOPIC.startswith("PASTE"):
+        with open("dashboard.html", "wb") as f:
+            f.write(page)
+        print("Dashboard saved to dashboard.html")
+        return
+    req = urllib.request.Request(
+        f"https://ntfy.sh/{NTFY_TOPIC}", data=page, method="PUT",
+        headers={"Title": "Sports bot dashboard", "Filename": "dashboard.html",
+                 "Tags": TAGS["DASH"],
+                 "Message": "Tap the attachment to open your results dashboard."})
+    try:
+        urllib.request.urlopen(req, timeout=20)
+        print("Dashboard sent.")
+    except Exception as e:
+        print("dashboard send failed:", e)
+
+
 def run_pass():
     state = load_state()
     alerted = set(state["alerted"])
     rows = load_rows()
     now = datetime.now(timezone.utc)
-    next_tip, left, burst, hits, pool = None, None, False, [], []
+    next_tip, left, burst, hits, pool, board = None, None, False, [], [], []
     print(f"\n######## {now.astimezone():%a %I:%M %p} ########")
 
     for sport, cfg in SPORTS.items():
@@ -914,6 +1326,7 @@ def run_pass():
         if not games:
             continue
         kal, kc = load_kalshi(cfg)
+        ctx = team_context(sport, state, now)
         print(f"\n===== {sport}: {len(games)} games | Kalshi {kc} | credits left {left} =====")
         if KALSHI_ONLY:   # Kalshi has team totals but no props/1H here: save credits
             extra = "team_totals" if "team_totals" in (cfg.get("period") or "") else ""
@@ -929,7 +1342,7 @@ def run_pass():
                     merge_books(g, data)
                 except Exception as e:
                     print(f"  {g['away_team']} @ {g['home_team']}: no 1H/props yet ({e})")
-            burst |= process_game(g, sport, cfg, kal, rows, state, now, hits, pool)
+            burst |= process_game(g, sport, cfg, kal, rows, state, now, hits, pool, ctx, board)
         if left is not None and int(float(left)) < MIN_CREDITS:
             record_credits(state, left, now)
             today = now.astimezone().date().isoformat()
@@ -967,6 +1380,7 @@ def run_pass():
     state["pending"] = new_pending
 
     build_combo(pool, state, rows, now)
+    send_board(board, state, now)
     if left is not None:
         record_credits(state, left, now)
     recap(rows, state, now)
@@ -1000,7 +1414,13 @@ def report():
         print(f"\nBy {col}:")
         for g, rs in sorted(groups.items(), key=lambda x: -len(x[1])):
             print("  " + summarize(rs, g, now).replace("\n", "\n  "))
-    print("\n" + credit_line(load_state(), now))
+    st = load_state()
+    print("\n" + segment_table(rows))
+    print("\n" + tag_table(rows))
+    print("\n" + learn(rows, st))
+    print("\n" + calibration(rows))
+    save_state(st, set(st["alerted"]))
+    print("\n" + credit_line(st, now))
     print("\nPositive avg CLV over 100+ bets = a real edge. Under 100 = still noise.")
 
 
@@ -1082,6 +1502,12 @@ if __name__ == "__main__":
         sys.exit(0)
     if "--kalshi-debug" in sys.argv:
         kalshi_debug()
+        sys.exit(0)
+    if "--dashboard" in sys.argv:
+        st, rws = load_state(), load_rows()
+        settle(rws, datetime.now(timezone.utc))
+        save_rows(rws)
+        send_dashboard(rws, st, datetime.now(timezone.utc))
         sys.exit(0)
     if ODDS_API_KEY.startswith("PASTE") and "--report" not in sys.argv:
         sys.exit("No API key. Run:  echo YOUR_KEY > odds_key.txt")
