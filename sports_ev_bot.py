@@ -1675,42 +1675,60 @@ def backtest(sport, days):
         dates.append(d)
     print(f"Backtesting {sport} over {len(dates)} game days "
           f"(~{len(dates) * 30} credits)...")
-    bets, left, skipped = [], None, 0
-    for d in dates:
+    bets, left, first_left = [], None, None
+    diag = {"days_ok": 0, "errors": 0, "err": "", "games": 0, "scored": 0, "sharp": 0,
+            "consensus": 0, "no_scores": 0}
+    for n_day, d in enumerate(dates):
         hour = 16 if (nfl and d.weekday() in (5, 6)) else 22
         snap = datetime(d.year, d.month, d.day, hour, tzinfo=timezone.utc)
         q = urllib.parse.urlencode({
             "apiKey": ODDS_API_KEY, "bookmakers": BOOKMAKERS, "markets": "h2h,spreads,totals",
             "oddsFormat": "american", "date": iso(snap)})
         try:
-            data, left = http_json(f"https://api.the-odds-api.com/v4/historical/sports/"
-                                   f"{sport}/odds?{q}")
+            data, l2 = http_json(f"https://api.the-odds-api.com/v4/historical/sports/"
+                                 f"{sport}/odds?{q}")
+            left = l2 or left
+            first_left = first_left if first_left is not None else l2
         except Exception as e:
-            print(f"  {d}: historical odds unavailable ({e})")
-            skipped += 1
+            msg = str(e)
+            try:
+                msg += " " + e.read().decode()[:150]
+            except Exception:
+                pass
+            print(f"  {d}: historical odds unavailable ({msg})")
+            diag["errors"] += 1
+            diag["err"] = diag["err"] or msg
+            if diag["errors"] >= 3 and diag["days_ok"] == 0:
+                break   # the endpoint is refusing us - stop before wasting time
             continue
+        diag["days_ok"] += 1
         events = data.get("data", []) if isinstance(data, dict) else []
         ctx = team_context(sport, st, snap)
         try:
             finals = espn_day(sport, d.isoformat(), st)
         except Exception as e:
             print(f"  {d}: scores unavailable ({e})")
-            continue
+            finals = []
         for ev in events:
             start = parse_t(ev["commence_time"])
             if not (snap < start < snap + timedelta(hours=14)):
                 continue
+            diag["games"] += 1
             score = next(({ev["home_team"]: hs, ev["away_team"]: as_}
                           for h, a, hs, as_ in finals
                           if nick(h) == nick(ev["home_team"]) and nick(a) == nick(ev["away_team"])),
                          None)
             if not score:
+                diag["no_scores"] += 1
                 continue
+            diag["scored"] += 1
             fair, _ = analyze(ev)
+            has_sharp = any(fs for (mk, *_), (_, fs) in fair.items())
+            diag["sharp" if has_sharp else "consensus"] += 1
             _, stt = game_context(ev, sport, ctx, start, snap)
             for k, (p, fs) in fair.items():
-                if not fs or k[0] not in ("h2h", "spreads", "totals"):
-                    continue          # sharp (Pinnacle) main lines only
+                if k[0] not in ("h2h", "spreads", "totals") or (has_sharp and not fs):
+                    continue   # Pinnacle when it has the game, else the book average
                 row = {"market": k[0], "name": k[1],
                        "point": "" if k[2] is None else k[2], "player": k[3]}
                 res = grade_row(row, score, ev)
@@ -1719,6 +1737,20 @@ def backtest(sport, days):
                 tags = bet_tags(k, stt, ev["home_team"], ev["away_team"])
                 for sk in system_keys(k, p, tags, ev["home_team"]):
                     bets.append((sk, p, res == "W"))
+        # safety: odds are coming back but nothing matches final scores -> stop paying
+        if n_day >= 2 and diag["games"] and not diag["scored"]:
+            print("  games found but none matched ESPN scores - stopping early")
+            break
+    try:
+        used = int(float(first_left)) - int(float(left)) + 30 if first_left and left else None
+    except (TypeError, ValueError):
+        used = None
+    diag_line = (f"\nCheck: {diag['days_ok']} days of odds, {diag['games']} games, "
+                 f"{diag['scored']} matched to final scores ({diag['sharp']} Pinnacle, "
+                 f"{diag['consensus']} book avg), {diag['no_scores']} missing scores"
+                 + (f", {diag['errors']} odds errors: {diag['err'][:120]}" if diag['errors'] else "")
+                 + (f"\nCredits used: ~{used}, left: {left}" if used is not None else ""))
+    print(diag_line)
     if left is not None:
         record_credits(st, left, now)
     systems = {}
@@ -1752,7 +1784,7 @@ def backtest(sport, days):
             f"{max(1, round(tested * 0.023))} could pass, so treat PASS as 'worth watching live'.")
     notify("INFO", f"Backtest {sport.split('_')[-1].upper()} {days}d: {len(passed)} passed",
            ("Best systems vs the sharp line:\n" + "\n".join(top) if top
-            else "Not enough games to judge.") + warn)
+            else "Not enough games to judge.") + warn + diag_line)
 
 
 def kalshi_debug():
