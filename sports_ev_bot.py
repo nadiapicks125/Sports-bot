@@ -149,9 +149,9 @@ PROP_STATS = [   # (words in Kalshi's series title, Odds API prop market)
 PROP_SKIP = ("protect", "season", "highest", "round", "quarter", "half", "leader",
              "mvp", "combo", "first", "1st", "double", "triple", "award", "+", "&", " and ",
              "combined", "ladder", "escalator", "precise", "margin", "series", "playoff",
-             "summer", "head", "h2h", "one ", "exact")
+             "summer", "head", "h2h", "one ", "exact", "fantasy")
 PROP_TICKER_SKIP = ("LADDER", "ESCALATOR", "COMBINED", "PRECISE", "MARGIN", "SERIES", "PLAYOFF",
-                    "SUMMER", "H2H", "ONE", "SSS", "PROT", "SEASON", "MVP")
+                    "SUMMER", "H2H", "ONE", "SSS", "PROT", "SEASON", "MVP", "FFPTS", "FANTASY")
 # confirmed single-stat series (from the Kalshi debug run); other names are combos/specials
 PROP_KNOWN = {"KXNBA": {"KXNBAPTS": "player_points", "KXNBAREB": "player_rebounds",
                         "KXNBAAST": "player_assists", "KXNBA3PT": "player_threes"}}
@@ -1590,7 +1590,9 @@ def run_pass():
         if KALSHI_ONLY:   # only what Kalshi lists: team totals + player props
             parts = ["team_totals"] if "team_totals" in (cfg.get("period") or "") else []
             if cfg.get("kalshi_props") and kc.get("prop"):   # Kalshi has props today
-                parts.append(cfg.get("props", ""))
+                have = {mk for _, mk in prop_series(cfg["kalshi_props"], state)}
+                # only pay for the sportsbook prop markets Kalshi actually lists
+                parts += [m for m in cfg.get("props", "").split(",") if m in have]
             extra = ",".join(x for x in parts if x)
         else:
             extra = ",".join(x for x in (cfg.get("period"), cfg.get("props")) if x)
