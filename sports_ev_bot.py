@@ -1007,28 +1007,48 @@ def nick(team):
     return team.lower().split()[-1] if team else ""
 
 
+ESPN_SEEN = {"events": 0, "final": 0}
+
+
+def _score(v):
+    if isinstance(v, dict):
+        v = v.get("value", v.get("displayValue"))
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
 def espn_day(sport, day, state):
-    """Finished games on one past date (cached forever - final scores don't change)."""
+    """Finished games on one past date. Cached only once every game that day is final."""
     cache = state.setdefault("espn", {})
-    key = f"{sport}|{day}"
+    key = f"v2|{sport}|{day}"
     if key in cache:
         return cache[key]
     data, _ = http_json(f"https://site.api.espn.com/apis/site/v2/sports/{ESPN[sport]}"
-                        f"/scoreboard?dates={day.replace('-', '')}")
-    games = []
+                        f"/scoreboard?dates={day.replace('-', '')}&limit=100")
+    games, unfinished = [], 0
     for ev in data.get("events", []):
+        ESPN_SEEN["events"] += 1
         comp = (ev.get("competitions") or [{}])[0]
-        if not comp.get("status", {}).get("type", {}).get("completed"):
+        stype = ((comp.get("status") or ev.get("status") or {}).get("type") or {})
+        if not (stype.get("completed") or stype.get("state") == "post"):
+            unfinished += 1
             continue
         t = {}
         for c in comp.get("competitors", []):
-            t[c.get("homeAway")] = (c.get("team", {}).get("displayName", ""),
-                                    float(c.get("score") or 0))
-        if "home" in t and "away" in t:
+            team = c.get("team") or {}
+            t[c.get("homeAway")] = (team.get("displayName") or team.get("name") or "",
+                                    _score(c.get("score")))
+        if "home" in t and "away" in t and None not in (t["home"][1], t["away"][1]):
             games.append([t["home"][0], t["away"][0], t["home"][1], t["away"][1]])
-    cache[key] = games
+            ESPN_SEEN["final"] += 1
+    if not unfinished and (games or not data.get("events")):
+        cache[key] = games
+    for k in [k for k in cache if not k.startswith("v2|")]:
+        del cache[k]                      # drop old-format entries
     if len(cache) > 220:   # keep ~200 days (backtests look further back)
-        for k in sorted(cache, key=lambda x: x.split("|")[1])[:-200]:
+        for k in sorted(cache, key=lambda x: x.split("|")[-1])[:-200]:
             del cache[k]
     return games
 
@@ -1720,6 +1740,9 @@ def backtest(sport, days):
                          None)
             if not score:
                 diag["no_scores"] += 1
+                if not diag.get("ex"):
+                    diag["ex"] = (f"odds: {ev['away_team']} @ {ev['home_team']}; ESPN: "
+                                  + (f"{finals[0][1]} @ {finals[0][0]}" if finals else "none"))
                 continue
             diag["scored"] += 1
             fair, _ = analyze(ev)
@@ -1749,6 +1772,8 @@ def backtest(sport, days):
                  f"{diag['scored']} matched to final scores ({diag['sharp']} Pinnacle, "
                  f"{diag['consensus']} book avg), {diag['no_scores']} missing scores"
                  + (f", {diag['errors']} odds errors: {diag['err'][:120]}" if diag['errors'] else "")
+                 + f"\nESPN: {ESPN_SEEN['events']} games listed, {ESPN_SEEN['final']} final"
+                 + (f" (e.g. {diag['ex']})" if diag.get("ex") else "")
                  + (f"\nCredits used: ~{used}, left: {left}" if used is not None else ""))
     print(diag_line)
     if left is not None:
