@@ -213,7 +213,7 @@ def kalshi_cost(a):  return a + KALSHI_FEE * a * (1 - a)
 
 # ---------------------------- data ----------------------------
 def http_json(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "sharp-bot/4"})
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)", "Accept": "application/json"})
     with urllib.request.urlopen(req, timeout=20) as r:
         return json.load(r), r.headers.get("x-requests-remaining")
 
@@ -1007,7 +1007,8 @@ def nick(team):
     return team.lower().split()[-1] if team else ""
 
 
-ESPN_SEEN = {"events": 0, "final": 0}
+ESPN_SEEN = {"events": 0, "final": 0, "err": "", "nba_cdn": 0}
+NBA_SCHED = {}
 
 
 def _score(v):
@@ -1053,6 +1054,53 @@ def espn_day(sport, day, state):
     return games
 
 
+def nba_cdn_day(day):
+    """Backup score source for NBA: the league's own season schedule file (one download)."""
+    if "games" not in NBA_SCHED:
+        NBA_SCHED["games"] = {}
+        data, _ = http_json("https://cdn.nba.com/static/json/staticData/scheduleLeagueV2.json")
+        for gd in (data.get("leagueSchedule") or {}).get("gameDates", []):
+            for g in gd.get("games", []):
+                if g.get("gameStatus") != 3:
+                    continue
+                raw = g.get("gameDateEst") or gd.get("gameDate") or ""
+                if "/" in raw[:10]:
+                    m, d_, y = raw[:10].split("/")
+                    raw = f"{y}-{m}-{d_}"
+                h, a = g.get("homeTeam") or {}, g.get("awayTeam") or {}
+                try:
+                    NBA_SCHED["games"].setdefault(raw[:10], []).append(
+                        [f"{h['teamCity']} {h['teamName']}", f"{a['teamCity']} {a['teamName']}",
+                         float(h["score"]), float(a["score"])])
+                except (KeyError, TypeError, ValueError):
+                    continue
+    return NBA_SCHED["games"].get(day, [])
+
+
+def final_scores(sport, day, state):
+    """Final scores for a past date: ESPN first, NBA.com as a backup."""
+    err = ""
+    try:
+        games = espn_day(sport, day, state)
+        if games:
+            return games
+    except Exception as e:
+        err = str(e)[:80]
+        ESPN_SEEN["err"] = ESPN_SEEN["err"] or err
+    if sport == "basketball_nba":
+        try:
+            games = nba_cdn_day(day)
+            ESPN_SEEN["nba_cdn"] += len(games)
+            if games:
+                state.setdefault("espn", {})[f"v2|{sport}|{day}"] = games
+            return games
+        except Exception as e:
+            ESPN_SEEN["err"] = (ESPN_SEEN["err"] + f" | NBA.com: {str(e)[:60]}").strip(" |")
+    if err:
+        raise RuntimeError(err)
+    return []
+
+
 def team_context(sport, state, now):
     """nickname -> {'ago': [days ago of each game], 'form': ['W','L',...]} newest first."""
     if sport not in ESPN:
@@ -1062,7 +1110,7 @@ def team_context(sport, state, now):
     for i in range(1, CTX_DAYS[sport] + 1):
         d = (today - timedelta(days=i)).isoformat()
         try:
-            games = espn_day(sport, d, state)
+            games = final_scores(sport, d, state)
         except Exception as e:
             print(f"  (context: ESPN {d} unavailable: {e})")
             continue
@@ -1699,6 +1747,17 @@ def backtest(sport, days):
     diag = {"days_ok": 0, "errors": 0, "err": "", "games": 0, "scored": 0, "sharp": 0,
             "consensus": 0, "no_scores": 0}
     for n_day, d in enumerate(dates):
+        try:
+            finals = final_scores(sport, d.isoformat(), st)
+        except Exception as e:
+            print(f"  {d}: scores unavailable ({e})")
+            finals = []
+        if not finals:   # no final scores -> don't pay for that day's odds
+            diag["no_score_days"] = diag.get("no_score_days", 0) + 1
+            if n_day >= 2 and not diag["days_ok"]:
+                print("  no final scores for 3 days - stopping before spending credits")
+                break
+            continue
         hour = 16 if (nfl and d.weekday() in (5, 6)) else 22
         snap = datetime(d.year, d.month, d.day, hour, tzinfo=timezone.utc)
         q = urllib.parse.urlencode({
@@ -1724,11 +1783,6 @@ def backtest(sport, days):
         diag["days_ok"] += 1
         events = data.get("data", []) if isinstance(data, dict) else []
         ctx = team_context(sport, st, snap)
-        try:
-            finals = espn_day(sport, d.isoformat(), st)
-        except Exception as e:
-            print(f"  {d}: scores unavailable ({e})")
-            finals = []
         for ev in events:
             start = parse_t(ev["commence_time"])
             if not (snap < start < snap + timedelta(hours=14)):
@@ -1772,7 +1826,9 @@ def backtest(sport, days):
                  f"{diag['scored']} matched to final scores ({diag['sharp']} Pinnacle, "
                  f"{diag['consensus']} book avg), {diag['no_scores']} missing scores"
                  + (f", {diag['errors']} odds errors: {diag['err'][:120]}" if diag['errors'] else "")
-                 + f"\nESPN: {ESPN_SEEN['events']} games listed, {ESPN_SEEN['final']} final"
+                 + f"\nScores: ESPN {ESPN_SEEN['events']} listed/{ESPN_SEEN['final']} final, "
+                   f"NBA.com {ESPN_SEEN['nba_cdn']}, days with no scores {diag.get('no_score_days', 0)}"
+                 + (f"\nScore error: {ESPN_SEEN['err'][:140]}" if ESPN_SEEN['err'] else "")
                  + (f" (e.g. {diag['ex']})" if diag.get("ex") else "")
                  + (f"\nCredits used: ~{used}, left: {left}" if used is not None else ""))
     print(diag_line)
