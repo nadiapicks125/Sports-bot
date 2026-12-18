@@ -53,8 +53,8 @@ NTFY_TOPIC   = _read("ntfy_topic.txt", "PASTE_YOUR_TOPIC")
 SPORTS = {
     "basketball_nba": {
         "game": "h2h,spreads,totals", "period": "h2h_h1,team_totals",
-        "props": "player_points,player_rebounds,player_assists,player_threes,"
-                 "player_points_rebounds_assists",
+        "props": "player_points,player_rebounds,player_assists,player_threes",
+        "kalshi_props": "KXNBA",    # auto-finds Kalshi's NBA player-prop series
         "kalshi": {"h2h": "KXNBAGAME", "spread": "KXNBASPREAD",
                    "total": "KXNBATOTAL", "team_total": "KXNBATEAMTOTAL"},
         "sigma": {"spread": 12.5, "total": 18.0, "team_total": 11.5},
@@ -62,6 +62,7 @@ SPORTS = {
     "americanfootball_nfl": {
         "game": "h2h,spreads,totals", "period": "h2h_h1,team_totals",
         "props": "player_pass_yds,player_rush_yds,player_reception_yds,player_receptions",
+        "kalshi_props": "KXNFL",    # auto-finds Kalshi's NFL player-prop series
         "kalshi": {"h2h": "KXNFLGAME", "spread": "KXNFLSPREAD",
                    "total": "KXNFLTOTAL", "team_total": "KXNFLTEAMTOTAL"},
         # No model for NFL: final margins pile up on 3 and 7, so a smooth model
@@ -130,8 +131,29 @@ MAX_BURSTS       = 3
 
 GAME_HOURS_AHEAD  = 36
 NEAR_TIP_HOURS    = 3
-EXTRA_REFRESH_MIN = 30
+EXTRA_REFRESH_MIN = 45     # re-pull props/team totals at most this often per game
 MIN_CREDITS       = 15
+DAILY_BUDGET      = 600    # after this many credits in a day, skip props/team totals
+                           # (20,000/month = ~650/day; game lines keep running)
+
+# ---- Kalshi player props ----
+# Kalshi lists ladders like "Player: 20+" (points). The bot finds the matching
+# sportsbook prop, prices each rung, and needs a bigger edge on model-priced rungs.
+PROP_MODEL_EV = 0.06
+PROP_STATS = [   # (words in Kalshi's series title, Odds API prop market)
+    (("three",), "player_threes"), (("3-point",), "player_threes"),
+    (("rebound",), "player_rebounds"), (("assist",), "player_assists"),
+    (("passing yard",), "player_pass_yds"), (("rushing yard",), "player_rush_yds"),
+    (("receiving yard",), "player_reception_yds"), (("reception",), "player_receptions"),
+    (("point",), "player_points")]
+PROP_SKIP = ("protect", "season", "highest", "round", "quarter", "half", "leader",
+             "mvp", "combo", "first", "1st", "double", "triple", "award")
+# how each stat is spread around its line: ("normal", sd as share of line, min sd)
+# or ("poisson",) for small counts
+PROP_DIST = {"player_points": ("normal", 0.28, 3.5), "player_pass_yds": ("normal", 0.22, 25),
+             "player_rush_yds": ("normal", 0.45, 14), "player_reception_yds": ("normal", 0.5, 14),
+             "player_rebounds": ("poisson",), "player_assists": ("poisson",),
+             "player_threes": ("poisson",), "player_receptions": ("poisson",)}
 RECAP_HOUR        = 9     # local time for the daily recap push
 
 BANKROLL = 500.0
@@ -247,17 +269,48 @@ def kalshi_events(series):
     return out
 
 
-def load_kalshi(cfg):
+def prop_series(prefix, state):
+    """Find Kalshi's player-prop series for a league (e.g. KXNBA) once a day.
+    Returns [(series_ticker, odds_api_market)]."""
+    cache = state.setdefault("kprops", {})
+    day = datetime.now(timezone.utc).date().isoformat()
+    hit = cache.get(prefix)
+    if hit and hit.get("day") == day:
+        return [tuple(x) for x in hit["series"]]
+    found = []
+    try:
+        data, _ = http_json(f"{KALSHI}/series?" + urllib.parse.urlencode({"category": "Sports"}))
+        for s in data.get("series") or []:
+            t, title = s.get("ticker", ""), (s.get("title") or "").lower()
+            if not t.upper().startswith(prefix) or "player" not in title:
+                continue
+            if any(w in title for w in PROP_SKIP):
+                continue
+            for words, mk in PROP_STATS:
+                if all(w in title for w in words):
+                    found.append((t, mk))
+                    break
+    except Exception as e:
+        print(f"  Kalshi prop list unavailable ({e})")
+        return [tuple(x) for x in (hit or {}).get("series", [])]
+    cache[prefix] = {"day": day, "series": found}
+    return found
+
+
+def load_kalshi(cfg, state=None):
     out, counts = [], {}
-    for kind, series in (cfg.get("kalshi") or {}).items():
+    todo = [(kind, series, None) for kind, series in (cfg.get("kalshi") or {}).items()]
+    if cfg.get("kalshi_props") and state is not None:
+        todo += [("prop", s, mk) for s, mk in prop_series(cfg["kalshi_props"], state)]
+    for kind, series, stat in todo:
         try:
             evs = kalshi_events(series)
         except Exception as e:
             print(f"  Kalshi {series}: unavailable ({e})")
             continue
-        counts[kind] = len(evs)
+        counts[kind] = counts.get(kind, 0) + len(evs)
         for ev in evs:
-            out.append({"kind": kind, "markets": ev.get("markets") or [],
+            out.append({"kind": kind, "stat": stat, "markets": ev.get("markets") or [],
                         "ticker": ev.get("event_ticker", ""),
                         "text": f"{ev.get('title', '')} {ev.get('sub_title', '')}"})
     return out, counts
@@ -380,6 +433,18 @@ def kalshi_contracts(kal, g, start):
                     x = float(r.group(2))
                     pairs = [(("team_totals", "Over", x, t), yes, f"{t} over {x:g} (YES)"),
                              (("team_totals", "Under", x, t), no, f"{t} over {x:g} (NO)")]
+            elif ev["kind"] == "prop":
+                # "Kyshawn George: 10+" = 10 or more = sportsbook Over 9.5
+                r = None
+                for s in (m.get("yes_sub_title"), m.get("title"), m.get("subtitle")):
+                    r = re.search(r"^\s*(.+?):\s*(\d+(?:\.\d+)?)\s*\+", s or "")
+                    if r:
+                        break
+                if r:
+                    who, n = r.group(1).strip(), float(r.group(2))
+                    stat = STAT.get(ev["stat"], "")
+                    pairs = [((ev["stat"], "Over", n - 0.5, who), yes, f"{who} {n:g}+ {stat} (YES)"),
+                             ((ev["stat"], "Under", n - 0.5, who), no, f"{who} {n:g}+ {stat} (NO)")]
             for k, a, lab in pairs:
                 if 0.02 <= a <= 0.98:
                     out.append((k, a, lab))
@@ -397,9 +462,80 @@ def line_key(market, o):
 
 def is_star(k):
     mk, _, point, player = k
-    if not mk.startswith("player"):
+    if not mk.startswith("player") or KALSHI_ONLY:   # Kalshi picks its own players
         return True
     return player in STAR_PLAYERS or (point is not None and point >= STAR_MIN_LINE.get(mk, 0))
+
+
+def norm_name(s):
+    """'Luka Dončić Jr.' -> 'luka doncic' so Kalshi and sportsbook names match."""
+    import unicodedata
+    s = unicodedata.normalize("NFKD", s or "").encode("ascii", "ignore").decode().lower()
+    s = re.sub(r"[^a-z ]", " ", s)
+    words = [w for w in s.split() if w not in ("jr", "sr", "ii", "iii", "iv", "v")]
+    return " ".join(words)
+
+
+def resolve_player(k, fair):
+    """Swap Kalshi's spelling of a player for the sportsbook's, if we can match it."""
+    mk, side, point, who = k
+    target = norm_name(who)
+    names = {pl for (m2, _, _, pl) in fair if m2 == mk and pl}
+    exact = [n for n in names if norm_name(n) == target]
+    if not exact and target:   # fallback: same last name + first initial
+        tw = target.split()
+        exact = [n for n in names if (lambda w: w and w[-1] == tw[-1] and w[0][0] == tw[0][0])(
+            norm_name(n).split())]
+    return (mk, side, point, exact[0]) if len(exact) == 1 else None
+
+
+def poisson_ge(lam, k):
+    """P(X >= k) for a Poisson count."""
+    import math
+    if k <= 0:
+        return 1.0
+    term, cdf = math.exp(-lam), 0.0
+    for i in range(int(k)):
+        cdf += term
+        term *= lam / (i + 1)
+    return max(0.0, 1 - cdf)
+
+
+def prop_fair(k, fair):
+    """Price any Kalshi prop rung from the sportsbook prop line for that player."""
+    import math
+    mk, side, point, player = k
+    dist = PROP_DIST.get(mk)
+    anchors = [(p2, n2, p, fs) for (m2, n2, p2, pl2), (p, fs) in fair.items()
+               if m2 == mk and pl2 == player and p2 is not None]
+    if not dist or not anchors:
+        return None
+    if any(a[3] for a in anchors):
+        anchors = [a for a in anchors if a[3]]
+    probs = []
+    for line, n2, p, _ in anchors:
+        p_over = p if n2 == "Over" else 1 - p
+        p_over = min(max(p_over, 0.02), 0.98)
+        if dist[0] == "normal":
+            sd = max(dist[2], dist[1] * line)
+            mu = line + sd * N.inv_cdf(p_over)
+            if abs(point - line) > sd:
+                continue
+            po = 1 - N.cdf((point - mu) / sd)
+        else:
+            lo, hi = 0.01, 60.0
+            for _ in range(60):          # find the average that matches the line
+                mid = (lo + hi) / 2
+                lo, hi = (mid, hi) if poisson_ge(mid, math.floor(line) + 1) < p_over else (lo, mid)
+            lam = (lo + hi) / 2
+            if abs(point - line) > max(2.0, 0.5 * lam):
+                continue
+            po = poisson_ge(lam, math.floor(point) + 1)
+        probs.append(po)
+    if not probs:
+        return None
+    po = sum(probs) / len(probs)
+    return (po if side == "Over" else 1 - po), anchors[0][3], True
 
 
 def analyze(event):
@@ -438,6 +574,8 @@ def fair_for(k, fair, sig):
     if k in fair:
         return fair[k][0], fair[k][1], False
     mk, name, point, player = k
+    if mk.startswith("player"):
+        return prop_fair(k, fair)
     s = (sig or {}).get(SIG_KEY.get(mk, ""))
     if point is None or not s:
         return None
@@ -472,7 +610,8 @@ MKT_NAME = {"h2h": "ML", "h2h_h1": "1H", "spreads": "spreads", "totals": "totals
 
 def seg_of(sport, tier, market, modeled=False):
     s = (sport or "").split("_")[-1].upper()
-    m = "props" if market.startswith("player") else MKT_NAME.get(market, market)
+    m = (f"props {STAT.get(market, '')}".strip() if market.startswith("player")
+         else MKT_NAME.get(market, market))
     return f"{s} {tier} {m}{' model' if modeled else ''}"
 
 
@@ -704,6 +843,23 @@ def summarize(lst, title, now):
     return s
 
 
+def over_budget(state, left, now):
+    """True once today's credit use passes DAILY_BUDGET (keeps 20K lasting the month)."""
+    try:
+        left = int(float(left))
+    except (TypeError, ValueError):
+        return False
+    c = state.get("credits", {})
+    day = now.astimezone().date().isoformat()
+    prev = [d for d in sorted(c) if d < day]
+    start = c[prev[-1]]["last"] if prev else c.get(day, {}).get("first")
+    if start is None:
+        return False
+    if start < left:   # plan renewed / reset today
+        start = c.get(day, {}).get("first", left)
+    return start - left >= DAILY_BUDGET
+
+
 def record_credits(state, left, now):
     """Remember credits left per local day so the recap can show the burn rate."""
     try:
@@ -871,8 +1027,8 @@ def espn_day(sport, day, state):
         if "home" in t and "away" in t:
             games.append([t["home"][0], t["away"][0], t["home"][1], t["away"][1]])
     cache[key] = games
-    if len(cache) > 60:
-        for k in sorted(cache, key=lambda x: x.split("|")[1])[:-45]:
+    if len(cache) > 220:   # keep ~200 days (backtests look further back)
+        for k in sorted(cache, key=lambda x: x.split("|")[1])[:-200]:
             del cache[k]
     return games
 
@@ -1020,6 +1176,10 @@ def process_game(g, sport, cfg, kal, rows, state, now, hits, pool=None, ctx=None
     # Kalshi: winners + spread/total/team-total ladders
     kshow, know = [], {}
     for k, a, lab in kalshi_contracts(kal, g, start):
+        if k[0].startswith("player"):
+            k = resolve_player(k, fair)   # Kalshi name -> sportsbook name
+            if not k:
+                continue                  # no sportsbook line for this player yet
         know[k] = a
         f = fair_for(k, fair, sig)
         if not f:
@@ -1027,8 +1187,11 @@ def process_game(g, sport, cfg, kal, rows, state, now, hits, pool=None, ctx=None
         p, from_sharp, modeled = f
         cost = kalshi_cost(a)
         ev = p / cost - 1
-        need = (cfg.get("model_ev", 0.04) if modeled
-                else KALSHI_MIN_EV + (0 if from_sharp else NO_SHARP_PENALTY))
+        if k[0].startswith("player"):
+            need = (PROP_MODEL_EV if modeled else KALSHI_MIN_EV) + (0 if from_sharp else NO_SHARP_PENALTY)
+        else:
+            need = (cfg.get("model_ev", 0.04) if modeled
+                    else KALSHI_MIN_EV + (0 if from_sharp else NO_SHARP_PENALTY))
         adj, off = learned(state, seg_of(sport, "KALSHI", k[0], modeled))
         hit = ev >= need + adj and not off
         if (pool is not None and not modeled and k[0] in ("h2h", "spreads", "totals")
@@ -1045,7 +1208,8 @@ def process_game(g, sport, cfg, kal, rows, state, now, hits, pool=None, ctx=None
             hits.append(dict(tier="KALSHI", k=k, book="kalshi", odds=to_american(cost), p=p,
                              sharp=from_sharp, ev=ev, move=0.0, eid=g["id"], game=game,
                              when=when, start=start, sport=sport, commence=g["commence_time"],
-                             extra=k[0] == "team_totals", klabel=lab, kprice=a,
+                             extra=k[0] == "team_totals" or k[0].startswith("player"),
+                             klabel=lab, kprice=a,
                              modeled=modeled, ctx=ctxline,
                              tags=bet_tags(k, st, g["home_team"], g["away_team"])))
     if kshow:
@@ -1092,6 +1256,9 @@ def fire(h, rows, now):
         body += f"\nContext: {h['ctx']}"
     if h.get("tags"):
         body += f"\nTags: {', '.join(h['tags'])}"
+    backed = backtest_match(h, h["game"].split(" @ ")[-1])
+    if backed:
+        body += f"\nBacktest-backed: {backed}"
     notify(h["tier"], title, body + f"\nPaper stake: ${stake}")
     rows.append({"logged_at": now.isoformat(timespec="minutes"), "tier": h["tier"],
                  "sport": h["sport"], "event_id": h["eid"], "game": h["game"],
@@ -1311,6 +1478,8 @@ def send_dashboard(rows, state, now):
 def run_pass():
     state = load_state()
     alerted = set(state["alerted"])
+    global SYSTEMS
+    SYSTEMS = state.get("systems") if isinstance(state.get("systems"), dict) else {}
     rows = load_rows()
     now = datetime.now(timezone.utc)
     next_tip, left, burst, hits, pool, board = None, None, False, [], [], []
@@ -1325,13 +1494,19 @@ def run_pass():
         games = [g for g in games if parse_t(g["commence_time"]) > now]
         if not games:
             continue
-        kal, kc = load_kalshi(cfg)
+        kal, kc = load_kalshi(cfg, state)
         ctx = team_context(sport, state, now)
         print(f"\n===== {sport}: {len(games)} games | Kalshi {kc} | credits left {left} =====")
-        if KALSHI_ONLY:   # Kalshi has team totals but no props/1H here: save credits
-            extra = "team_totals" if "team_totals" in (cfg.get("period") or "") else ""
+        if KALSHI_ONLY:   # only what Kalshi lists: team totals + player props
+            parts = ["team_totals"] if "team_totals" in (cfg.get("period") or "") else []
+            if cfg.get("kalshi_props") and kc.get("prop"):   # Kalshi has props today
+                parts.append(cfg.get("props", ""))
+            extra = ",".join(x for x in parts if x)
         else:
             extra = ",".join(x for x in (cfg.get("period"), cfg.get("props")) if x)
+        if extra and over_budget(state, left, now):
+            print(f"  (daily credit budget of {DAILY_BUDGET} reached: skipping props/team totals)")
+            extra = ""
         for g in sorted(games, key=lambda g: g["commence_time"]):
             start = parse_t(g["commence_time"])
             next_tip = start if next_tip is None else min(next_tip, start)
@@ -1368,7 +1543,9 @@ def run_pass():
     for h in hits:
         mk, _, _, player = h["k"]
         if h["tier"] == "KALSHI":
-            h["gkey"] = f"{h['eid']}|KALSHI|{mk}|{player if mk == 'team_totals' else ''}"
+            # one per game per bet type; props: one per player per stat
+            h["gkey"] = (f"{h['eid']}|KALSHI|{mk}|"
+                         f"{player if mk == 'team_totals' or mk.startswith('player') else ''}")
         else:
             h["gkey"] = f"{h['eid']}|{h['k']}|"
         if h["gkey"] not in best or h["ev"] > best[h["gkey"]]["ev"]:
@@ -1443,8 +1620,161 @@ def report():
     print("\nPositive avg CLV over 100+ bets = a real edge. Under 100 = still noise.")
 
 
+# ---------------------------- BACKTESTER ("Systems") ----------------------------
+# Tests situation ideas on past games against the SHARP line (Pinnacle):
+# "did teams in this spot win more often than the sharp price said?"
+# Uses historical odds (paid Odds API plans): ~30 credits per day tested.
+BT_MAX_DAYS = 90
+BT_PASS_N, BT_PASS_Z = 40, 2.0
+
+
+def system_keys(k, p, tags, home):
+    """Which 'systems' a bet belongs to, e.g. 'ML dog', 'ML dog & opp:B2B'."""
+    mk, name, point, _ = k
+    if mk == "h2h":
+        base = f"ML {'fav' if p > 0.5 else 'dog'}"
+    elif mk == "spreads":
+        base = f"Spread {'fav' if (point or 0) < 0 else 'dog'}"
+    elif mk == "totals":
+        base = f"Total {name}"
+    else:
+        return []
+    keys = [base]
+    if mk in ("h2h", "spreads"):
+        keys.append(f"{base} ({'home' if name == home else 'road'})")
+    keys += [f"{base} & {t}" for t in tags]
+    return keys
+
+
+SYSTEMS = {}   # sport -> passing systems, loaded from state each pass
+
+
+def backtest_match(h, home):
+    """Name the passing backtest system this live bet belongs to, if any."""
+    mine = SYSTEMS.get(h.get("sport"), [])
+    if not mine:
+        return ""
+    keys = set(system_keys(h["k"], h["p"], h.get("tags") or [], home))
+    hits = [s for s in mine if s["key"] in keys]
+    if not hits:
+        return ""
+    s = max(hits, key=lambda s: s["z"])
+    return f"{s['key']} ({s['edge']:+.1%} vs sharp over {s['n']} past bets)"
+
+
+def backtest(sport, days):
+    st = load_state()
+    now = datetime.now(timezone.utc)
+    today = (now - timedelta(hours=5)).date()
+    nfl = sport == "americanfootball_nfl"
+    dates = []
+    for i in range(1, days + 1):
+        d = today - timedelta(days=i)
+        if nfl and d.weekday() not in (0, 3, 5, 6):   # NFL plays Mon/Thu/Sat/Sun
+            continue
+        dates.append(d)
+    print(f"Backtesting {sport} over {len(dates)} game days "
+          f"(~{len(dates) * 30} credits)...")
+    bets, left, skipped = [], None, 0
+    for d in dates:
+        hour = 16 if (nfl and d.weekday() in (5, 6)) else 22
+        snap = datetime(d.year, d.month, d.day, hour, tzinfo=timezone.utc)
+        q = urllib.parse.urlencode({
+            "apiKey": ODDS_API_KEY, "bookmakers": BOOKMAKERS, "markets": "h2h,spreads,totals",
+            "oddsFormat": "american", "date": iso(snap)})
+        try:
+            data, left = http_json(f"https://api.the-odds-api.com/v4/historical/sports/"
+                                   f"{sport}/odds?{q}")
+        except Exception as e:
+            print(f"  {d}: historical odds unavailable ({e})")
+            skipped += 1
+            continue
+        events = data.get("data", []) if isinstance(data, dict) else []
+        ctx = team_context(sport, st, snap)
+        try:
+            finals = espn_day(sport, d.isoformat(), st)
+        except Exception as e:
+            print(f"  {d}: scores unavailable ({e})")
+            continue
+        for ev in events:
+            start = parse_t(ev["commence_time"])
+            if not (snap < start < snap + timedelta(hours=14)):
+                continue
+            score = next(({ev["home_team"]: hs, ev["away_team"]: as_}
+                          for h, a, hs, as_ in finals
+                          if nick(h) == nick(ev["home_team"]) and nick(a) == nick(ev["away_team"])),
+                         None)
+            if not score:
+                continue
+            fair, _ = analyze(ev)
+            _, stt = game_context(ev, sport, ctx, start, snap)
+            for k, (p, fs) in fair.items():
+                if not fs or k[0] not in ("h2h", "spreads", "totals"):
+                    continue          # sharp (Pinnacle) main lines only
+                row = {"market": k[0], "name": k[1],
+                       "point": "" if k[2] is None else k[2], "player": k[3]}
+                res = grade_row(row, score, ev)
+                if res == "P":
+                    continue
+                tags = bet_tags(k, stt, ev["home_team"], ev["away_team"])
+                for sk in system_keys(k, p, tags, ev["home_team"]):
+                    bets.append((sk, p, res == "W"))
+    if left is not None:
+        record_credits(st, left, now)
+    systems = {}
+    for sk, p, won in bets:
+        systems.setdefault(sk, []).append((p, won))
+    rows = []
+    for sk, v in systems.items():
+        n = len(v)
+        exp = sum(p for p, _ in v)
+        act = sum(1 for _, w in v if w)
+        var = sum(p * (1 - p) for p, _ in v) or 1
+        z = (act - exp) / var ** 0.5
+        roi = sum(((1 - p) / p) if w else -1 for p, w in v) / n
+        rows.append((sk, n, act / n, exp / n, z, roi))
+    rows.sort(key=lambda r: -r[4])
+    tested = len([r for r in rows if r[1] >= BT_PASS_N])
+    passed = [r for r in rows if r[1] >= BT_PASS_N and r[4] >= BT_PASS_Z]
+    lines = [f"{'PASS ' if r in passed else ''}{r[0]}: {r[1]} bets, won {r[2]:.0%} vs sharp "
+             f"{r[3]:.0%} ({r[2]-r[3]:+.1%}), z {r[4]:+.1f}, ROI at fair {r[5]:+.1%}"
+             for r in rows if r[1] >= 15]
+    print("\n".join(lines) or "No systems with 15+ bets.")
+    if not isinstance(st.get("systems"), dict):
+        st["systems"] = {}
+    st["systems"][sport] = [{"key": r[0], "n": r[1], "edge": r[2] - r[3], "z": r[4]}
+                            for r in passed]
+    st.setdefault("systems_info", {})[sport] = {"days": days, "when": now.isoformat(timespec="minutes"),
+                          "tested": tested}
+    save_state(st, set(st["alerted"]))
+    top = [l for l in lines[:6]]
+    warn = (f"\n{tested} systems had {BT_PASS_N}+ bets. By pure chance about "
+            f"{max(1, round(tested * 0.023))} could pass, so treat PASS as 'worth watching live'.")
+    notify("INFO", f"Backtest {sport.split('_')[-1].upper()} {days}d: {len(passed)} passed",
+           ("Best systems vs the sharp line:\n" + "\n".join(top) if top
+            else "Not enough games to judge.") + warn)
+
+
 def kalshi_debug():
     """Print raw Kalshi fields so we can see how contracts are worded/priced."""
+    st = {}
+    for sport, cfg in SPORTS.items():
+        if cfg.get("kalshi_props"):
+            found = prop_series(cfg["kalshi_props"], st)
+            print(f"\n##### {sport} player-prop series found: {found or 'NONE'}")
+            for series, mk in found[:4]:
+                try:
+                    evs = kalshi_events(series)
+                except Exception as e:
+                    print(f"  {series}: ERROR {e}")
+                    continue
+                print(f"  {series} ({mk}): {len(evs)} open events")
+                for ev in evs[:1]:
+                    print(f"   EVENT {ev.get('event_ticker')} | {ev.get('title')}")
+                    for m in (ev.get("markets") or [])[:3]:
+                        print(f"    - yes_sub='{m.get('yes_sub_title')}' title='{m.get('title')}'"
+                              f" yes={m.get('yes_ask_dollars', m.get('yes_ask'))}"
+                              f" no={m.get('no_ask_dollars', m.get('no_ask'))}")
     for sport, cfg in SPORTS.items():
         for kind, series in (cfg.get("kalshi") or {}).items():
             try:
@@ -1521,6 +1851,15 @@ if __name__ == "__main__":
         sys.exit(0)
     if "--kalshi-debug" in sys.argv:
         kalshi_debug()
+        sys.exit(0)
+    bt = next((a for a in sys.argv if a.startswith("--backtest")), None)
+    if bt:   # --backtest, --backtest-nfl, --backtest-nba-60
+        bits = bt.split("-")[3:]
+        sp = "americanfootball_nfl" if "nfl" in bits else "basketball_nba"
+        nd = next((int(b) for b in bits if b.isdigit()), 30)
+        if ODDS_API_KEY.startswith("PASTE"):
+            sys.exit("Missing ODDS_API_KEY.")
+        backtest(sp, max(1, min(nd, BT_MAX_DAYS)))
         sys.exit(0)
     if "--dashboard" in sys.argv:
         st, rws = load_state(), load_rows()
