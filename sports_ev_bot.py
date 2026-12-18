@@ -147,7 +147,22 @@ PROP_STATS = [   # (words in Kalshi's series title, Odds API prop market)
     (("receiving yard",), "player_reception_yds"), (("reception",), "player_receptions"),
     (("point",), "player_points")]
 PROP_SKIP = ("protect", "season", "highest", "round", "quarter", "half", "leader",
-             "mvp", "combo", "first", "1st", "double", "triple", "award")
+             "mvp", "combo", "first", "1st", "double", "triple", "award", "+", "&", " and ",
+             "combined", "ladder", "escalator", "precise", "margin", "series", "playoff",
+             "summer", "head", "h2h", "one ", "exact")
+PROP_TICKER_SKIP = ("LADDER", "ESCALATOR", "COMBINED", "PRECISE", "MARGIN", "SERIES", "PLAYOFF",
+                    "SUMMER", "H2H", "ONE", "SSS", "PROT", "SEASON", "MVP")
+# confirmed single-stat series (from the Kalshi debug run); other names are combos/specials
+PROP_KNOWN = {"KXNBA": {"KXNBAPTS": "player_points", "KXNBAREB": "player_rebounds",
+                        "KXNBAAST": "player_assists", "KXNBA3PT": "player_threes"}}
+# the event title must end in exactly one of these (blocks "Points + Rebounds" combos etc.)
+PROP_EVENT_WORDS = {
+    "player_points": ("points",), "player_rebounds": ("rebounds",),
+    "player_assists": ("assists",),
+    "player_threes": ("3-pointers", "3 pointers", "threes", "three pointers",
+                      "3-pointers made", "three-pointers", "3pt", "3-point field goals"),
+    "player_pass_yds": ("passing yards",), "player_rush_yds": ("rushing yards",),
+    "player_reception_yds": ("receiving yards",), "player_receptions": ("receptions",)}
 # how each stat is spread around its line: ("normal", sd as share of line, min sd)
 # or ("poisson",) for small counts
 PROP_DIST = {"player_points": ("normal", 0.28, 3.5), "player_pass_yds": ("normal", 0.22, 25),
@@ -272,7 +287,8 @@ def kalshi_events(series):
 def prop_series(prefix, state):
     """Find Kalshi's player-prop series for a league (e.g. KXNBA) once a day.
     Returns [(series_ticker, odds_api_market)]."""
-    cache = state.setdefault("kprops", {})
+    state.pop("kprops", None)          # old, too-loose list
+    cache = state.setdefault("kprops2", {})
     day = datetime.now(timezone.utc).date().isoformat()
     hit = cache.get(prefix)
     if hit and hit.get("day") == day:
@@ -284,7 +300,7 @@ def prop_series(prefix, state):
             t, title = s.get("ticker", ""), (s.get("title") or "").lower()
             if not t.upper().startswith(prefix) or "player" not in title:
                 continue
-            if any(w in title for w in PROP_SKIP):
+            if any(w in title for w in PROP_SKIP) or any(w in t.upper() for w in PROP_TICKER_SKIP):
                 continue
             for words, mk in PROP_STATS:
                 if all(w in title for w in words):
@@ -293,6 +309,8 @@ def prop_series(prefix, state):
     except Exception as e:
         print(f"  Kalshi prop list unavailable ({e})")
         return [tuple(x) for x in (hit or {}).get("series", [])]
+    if prefix in PROP_KNOWN:
+        found = list(PROP_KNOWN[prefix].items())
     cache[prefix] = {"day": day, "series": found}
     return found
 
@@ -310,6 +328,10 @@ def load_kalshi(cfg, state=None):
             continue
         counts[kind] = counts.get(kind, 0) + len(evs)
         for ev in evs:
+            if kind == "prop":   # "Golden State vs Toronto: Points" -> must be plain "points"
+                tail = (ev.get("title") or "").rsplit(":", 1)[-1].strip().lower()
+                if tail not in PROP_EVENT_WORDS.get(stat, ()):
+                    continue
             out.append({"kind": kind, "stat": stat, "markets": ev.get("markets") or [],
                         "ticker": ev.get("event_ticker", ""),
                         "text": f"{ev.get('title', '')} {ev.get('sub_title', '')}"})
