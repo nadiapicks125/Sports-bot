@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-SHARP SPORTS BOT v4 - NBA + NFL (PAPER MODE)
+SHARP SPORTS BOT v4 - NBA + NFL + NHL (PAPER MODE)
 
 Fair price = Pinnacle with the vig removed (power method). Every sportsbook
 line AND every Kalshi contract is compared to it.
@@ -57,7 +57,10 @@ SPORTS = {
         "kalshi_props": "KXNBA",    # auto-finds Kalshi's NBA player-prop series
         "kalshi": {"h2h": "KXNBAGAME", "spread": "KXNBASPREAD",
                    "total": "KXNBATOTAL", "team_total": "KXNBATEAMTOTAL"},
-        "sigma": {"spread": 12.5, "total": 18.0, "team_total": 11.5},
+        "sigma": {"spread": 12.5, "total": 18.0, "team_total": 11.5,
+                  "spread_q": 6.5, "total_q": 9.0, "spread_h": 9.0, "total_h": 13.0},
+        "kalshi_periods": ("q1",),  # NBA: 1st quarter only
+        "kalshi_prefix": "KXNBA",
         "model_ev": 0.05},   # alt lines priced by model: demand 5%
     "americanfootball_nfl": {
         "game": "h2h,spreads,totals", "period": "h2h_h1,team_totals",
@@ -69,7 +72,18 @@ SPORTS = {
         # misprices alt lines badly. NFL Kalshi lines are only compared when
         # they exactly match a real sharp line.
         "sigma": {},
+        "kalshi_periods": ("q1",),  # NFL: 1st quarter spread/total (winner ties too often)
+        "kalshi_prefix": "KXNFL",
+        "first_td": True,           # first touchdown scorer
         "model_ev": 0.06},
+    "icehockey_nhl": {
+        "game": "h2h,spreads,totals", "period": "",   # no props, no extras
+        "kalshi": {"h2h": "KXNHLGAME", "spread": "KXNHLSPREAD", "total": "KXNHLTOTAL"},
+        "kalshi_periods": ("p1", "p2", "p3"),   # NHL periods: totals/puck lines
+        "kalshi_prefix": "KXNHL",
+        # No model: hockey scores are low and lumpy, so only exact lines are compared.
+        "sigma": {},
+        "model_ev": 0.05},
     # Remove the # to turn college back on:
     # "basketball_ncaab": {"game": "h2h,spreads,totals"},
     # "americanfootball_ncaaf": {"game": "h2h,spreads,totals"},
@@ -111,9 +125,9 @@ SHARP_DOG_MOVE   = 0.03
 KALSHI_MIN_EV    = 0.03   # Kalshi line that exactly matches a sharp line (3% beats fees)
 KALSHI_FEE       = 0.07
 
-# ---- 3-leg Kalshi Combos (parlays) ----
+# ---- 2-leg Kalshi Combos (parlays) ----
 COMBO_ON        = True
-COMBO_LEGS      = 3
+COMBO_LEGS      = 2
 COMBO_MIN_EV    = 0.05   # only take a combo quote 5%+ below its fair price
 COMBO_LEG_MIN_P = 0.50   # each leg at least a coin flip...
 COMBO_LEG_MAX_P = 0.80   # ...but not a heavy favorite (adds little payout)
@@ -187,10 +201,39 @@ FIELDS = ["logged_at", "tier", "sport", "event_id", "game", "commence", "market"
 STAT = {"player_points": "PTS", "player_rebounds": "REB", "player_assists": "AST",
         "player_threes": "3PM", "player_points_rebounds_assists": "PRA",
         "player_pass_yds": "Pass Yds", "player_rush_yds": "Rush Yds",
-        "player_reception_yds": "Rec Yds", "player_receptions": "Rec"}
-MLABEL = {"h2h": "ML", "h2h_h1": "1H ML"}
+        "player_reception_yds": "Rec Yds", "player_receptions": "Rec",
+        "player_1st_td": "1st TD"}
+MLABEL = {"h2h": "ML", "h2h_h1": "1H ML", "h2h_q1": "Q1 ML", "h2h_q2": "Q2 ML",
+          "h2h_q3": "Q3 ML", "h2h_q4": "Q4 ML"}
 GRADABLE = {"h2h", "spreads", "totals", "team_totals"}
 SIG_KEY = {"spreads": "spread", "totals": "total", "team_totals": "team_total"}
+# ---- quarters + 1st half ----
+PERIODS = ("q1", "q2", "q3", "q4", "h1", "p1", "p2", "p3")
+PERIOD_NAME = {"q1": "Q1", "q2": "Q2", "q3": "Q3", "q4": "Q4", "h1": "1H",
+               "p1": "P1", "p2": "P2", "p3": "P3"}
+FIRST_TD_MIN_EV = 0.08   # first-TD prices carry big vig; demand a bigger edge
+# Kalshi pays NO to both teams if a quarter/half ends tied; sportsbook 2-way lines push.
+# So a Kalshi period-winner YES is worth the 2-way price x (1 - tie chance).
+# NFL periods tie far too often (0-0, 7-7) to price this way -> NFL period winners skipped.
+PERIOD_TIE = {"basketball_nba": {"q": 0.055, "h": 0.038}}
+
+
+def sig_key(mk):
+    if mk in SIG_KEY:
+        return SIG_KEY[mk]
+    base, _, per = mk.partition("_")
+    if base in ("spreads", "totals") and per in PERIODS:
+        return f"{SIG_KEY[base]}_{per[0]}"
+    return ""
+
+
+def period_tie(sport, mk):
+    """Tie chance for a period-winner market, or None if we can't price it."""
+    per = mk.partition("_")[2]
+    if not mk.startswith("h2h_") or per not in PERIODS:
+        return 0.0
+    t = PERIOD_TIE.get(sport)
+    return t.get(per[0]) if t else None
 EXTRA_CACHE, FORCE_REFRESH = {}, set()
 
 
@@ -315,12 +358,59 @@ def prop_series(prefix, state):
     return found
 
 
+def period_series(prefix, state):
+    """Find Kalshi's quarter / 1st-half series for a league once a day.
+    Returns [(series_ticker, kind, period)] e.g. ('KXNBA1QWINNER', 'h2h', 'q1')."""
+    state.pop("kperiods", None)
+    cache = state.setdefault("kperiods2", {})
+    day = datetime.now(timezone.utc).date().isoformat()
+    hit = cache.get(prefix)
+    if hit and hit.get("day") == day:
+        return [tuple(x) for x in hit["series"]]
+    found = []
+    try:
+        data, _ = http_json(f"{KALSHI}/series?" + urllib.parse.urlencode({"category": "Sports"}))
+        for se in data.get("series") or []:
+            t, title = se.get("ticker", ""), (se.get("title") or "").lower()
+            if not t.upper().startswith(prefix) or "team total" in title:
+                continue
+            if ("touchdown" in title or " td" in title) and ("first" in title or "1st" in title) \
+                    and not any(w in title for w in ("half", "quarter", "team", "season", "game 2")):
+                found.append((t, "first_td", None))
+                continue
+            if "player" in title:
+                continue
+            q, h, pr = Q_RE.search(title), H1_RE.search(title), P_RE.search(title)
+            if not (q or h or pr):
+                continue
+            per = (f"q{Q_NUM.get(q.group(1), 0) or q.group(2) or q.group(3)}" if q else "h1" if h
+                   else f"p{Q_NUM.get(pr.group(1), 0) or pr.group(2) or pr.group(3)}")
+            kind = ("spread" if "spread" in title else "total" if "total" in title else
+                    "h2h" if any(w in title for w in ("winner", "win", "moneyline")) else None)
+            if kind and any(w in title for w in ("season", "series", "playoff", "summer")):
+                kind = None
+            if kind:
+                found.append((t, kind, per))
+    except Exception as e:
+        print(f"  Kalshi quarter list unavailable ({e})")
+        return [tuple(x) for x in (hit or {}).get("series", [])]
+    cache[prefix] = {"day": day, "series": found}
+    return found
+
+
 def load_kalshi(cfg, state=None):
     out, counts = [], {}
-    todo = [(kind, series, None) for kind, series in (cfg.get("kalshi") or {}).items()]
+    todo = [(kind, series, None, None) for kind, series in (cfg.get("kalshi") or {}).items()]
     if cfg.get("kalshi_props") and state is not None:
-        todo += [("prop", s, mk) for s, mk in prop_series(cfg["kalshi_props"], state)]
-    for kind, series, stat in todo:
+        todo += [("prop", s, mk, None) for s, mk in prop_series(cfg["kalshi_props"], state)]
+    if (cfg.get("kalshi_periods") or cfg.get("first_td")) and cfg.get("kalshi_prefix") and state is not None:
+        for s_, kind, per in period_series(cfg["kalshi_prefix"], state):
+            if kind == "first_td" and not cfg.get("first_td"):
+                continue
+            if per and per not in (cfg.get("kalshi_periods") or ()):
+                continue
+            todo.append((kind, s_, None, per))
+    for kind, series, stat, per in todo:
         try:
             evs = kalshi_events(series)
         except Exception as e:
@@ -332,7 +422,8 @@ def load_kalshi(cfg, state=None):
                 tail = (ev.get("title") or "").rsplit(":", 1)[-1].strip().lower()
                 if tail not in PROP_EVENT_WORDS.get(stat, ()):
                     continue
-            out.append({"kind": kind, "stat": stat, "markets": ev.get("markets") or [],
+            out.append({"kind": kind, "stat": stat, "period": per,
+                        "markets": ev.get("markets") or [],
                         "ticker": ev.get("event_ticker", ""),
                         "text": f"{ev.get('title', '')} {ev.get('sub_title', '')}"})
     return out, counts
@@ -381,6 +472,39 @@ def team_in(text, full):
 PERIOD_WORDS = re.compile(r"\b(half|quarter|1st|2nd|3rd|4th|1h|2h|q[1-4]|period|first|second)\b")
 
 
+Q_RE = re.compile(r"\b(1st|first|2nd|second|3rd|third|4th|fourth)\s+quarter\b|\bq([1-4])\b|\b([1-4])q\b")
+H1_RE = re.compile(r"\b(1st|first)\s+half\b|\b1h\b")
+P_RE = re.compile(r"\b(1st|first|2nd|second|3rd|third)\s+period\b|\bp([1-3])\b|\b([1-3])p\b")
+Q_NUM = {"1st": 1, "first": 1, "2nd": 2, "second": 2, "3rd": 3, "third": 3, "4th": 4, "fourth": 4}
+
+
+def period_of(m, ev):
+    """None = full game, 'q1'..'q4' / 'h1' = that period, 'skip' = other periods."""
+    if ev.get("period"):
+        return ev["period"]
+    texts = [(m.get(f) or "").lower() for f in ("title", "yes_sub_title", "subtitle")]
+    for s in texts:
+        if s.startswith("full game"):
+            return None
+    for s in texts + [ev.get("text", "").lower()]:
+        q = Q_RE.search(s)
+        if q:
+            return f"q{Q_NUM.get(q.group(1), 0) or q.group(2) or q.group(3)}"
+        if H1_RE.search(s):
+            return "h1"
+        pr = P_RE.search(s)
+        if pr:
+            return f"p{Q_NUM.get(pr.group(1), 0) or pr.group(2) or pr.group(3)}"
+    return "skip" if not full_game(m) else None
+
+
+def strip_period(txt):
+    """'1st Quarter: Lakers wins by over 3.5' -> 'Lakers wins by over 3.5'."""
+    low = txt.lower()
+    return txt.split(":", 1)[1].strip() if ":" in txt and (
+        Q_RE.search(low) or H1_RE.search(low) or P_RE.search(low)) else txt
+
+
 def full_game(m):
     """Kalshi titles look like 'Full Game: over 29.5 points scored?'. Anything
     labeled with a half/quarter is a different bet and must be skipped."""
@@ -421,9 +545,14 @@ def kalshi_contracts(kal, g, start):
         if not (team_in(alltext, home) and team_in(alltext, away)):
             continue
         for m in mk:
-            if not full_game(m):
-                continue   # skip 1st-half / quarter contracts in the same event
-            txt = (m.get("yes_sub_title") or m.get("title") or "").strip()
+            per = None if ev["kind"] in ("prop", "first_td") else period_of(m, ev)
+            if per and ev["kind"] == "team_total":
+                per = "skip"
+            if per == "skip":
+                continue   # 2nd half / overtime / hockey periods etc.
+            sfx = f"_{per}" if per else ""
+            pre = f"{PERIOD_NAME[per]} " if per else ""
+            txt = strip_period((m.get("yes_sub_title") or m.get("title") or "").strip())
             low = txt.lower()
             yes, no = ask(m, "yes"), ask(m, "no")
             # bad-data guard: YES + NO asks should total just over $1. Below that
@@ -433,28 +562,34 @@ def kalshi_contracts(kal, g, start):
             pairs = []
             if ev["kind"] == "h2h":
                 t = which_team(txt, home, away)
-                if t:
-                    pairs = [(("h2h", t, None, ""), yes, f"{t} to win")]
+                if t and "tie" not in low:
+                    pairs = [(("h2h" + sfx, t, None, ""), yes,
+                              f"{t} to win {PERIOD_NAME[per]}" if per else f"{t} to win")]
             elif ev["kind"] == "spread":
                 r = re.search(r"(.+?) wins? by over ([\d.]+)", low)
                 t = r and which_team(r.group(1), home, away)
                 if t:
                     x = float(r.group(2))
-                    pairs = [(("spreads", t, -x, ""), yes, f"{t} wins by {x:g}+ (YES)"),
-                             (("spreads", other[t], x, ""), no, f"{t} wins by {x:g}+ (NO)")]
+                    pairs = [(("spreads" + sfx, t, -x, ""), yes, f"{pre}{t} wins by {x:g}+ (YES)"),
+                             (("spreads" + sfx, other[t], x, ""), no, f"{pre}{t} wins by {x:g}+ (NO)")]
             elif ev["kind"] == "total":
-                r = re.search(r"over ([\d.]+) points", low)
+                r = re.search(r"over ([\d.]+) (?:points|goals|runs)", low)
                 if r:
                     x = float(r.group(1))
-                    pairs = [(("totals", "Over", x, ""), yes, f"Over {x:g} total (YES)"),
-                             (("totals", "Under", x, ""), no, f"Over {x:g} total (NO)")]
+                    pairs = [(("totals" + sfx, "Over", x, ""), yes, f"{pre}Over {x:g} total (YES)"),
+                             (("totals" + sfx, "Under", x, ""), no, f"{pre}Over {x:g} total (NO)")]
             elif ev["kind"] == "team_total":
-                r = re.search(r"(.+?) over ([\d.]+) points", low)
+                r = re.search(r"(.+?) over ([\d.]+) (?:points|goals|runs)", low)
                 t = r and which_team(r.group(1), home, away)
                 if t:
                     x = float(r.group(2))
                     pairs = [(("team_totals", "Over", x, t), yes, f"{t} over {x:g} (YES)"),
                              (("team_totals", "Under", x, t), no, f"{t} over {x:g} (NO)")]
+            elif ev["kind"] == "first_td":
+                who = re.sub(r"\s*[:(].*$", "", txt).strip()
+                if who and not any(w in who.lower() for w in ("no touchdown", "none", "no td")):
+                    pairs = [(("player_1st_td", "Yes", None, who), yes, f"{who} first TD (YES)"),
+                             (("player_1st_td", "No", None, who), no, f"{who} first TD (NO)")]
             elif ev["kind"] == "prop":
                 # "Kyshawn George: 10+" = 10 or more = sportsbook Over 9.5
                 r = None
@@ -565,6 +700,19 @@ def analyze(event):
     for bk in event.get("bookmakers", []):
         for m in bk.get("markets", []):
             mk = m["key"]
+            if mk == "player_1st_td":   # one price per player: devig across the whole field
+                outs = [o for o in m["outcomes"] if o.get("description") and
+                        str(o.get("name", "")).lower() in ("yes", "over", o.get("description", "").lower())]
+                if len(outs) >= 15:   # need the full field, or the devig inflates everyone
+                    for o, p in zip(outs, devig([o["price"] for o in outs])):
+                        for side, pp in (("Yes", p), ("No", 1 - p)):
+                            k = (mk, side, None, o["description"])
+                            probs.setdefault(k, []).append(pp)
+                            if side == "Yes":
+                                prices.setdefault(k, []).append((bk["key"], o["price"]))
+                            if bk["key"] == SHARP:
+                                sharp[k] = pp
+                continue
             if mk != "h2h" and any(o["name"] == "Draw" for o in m["outcomes"]):
                 continue
             groups = {}
@@ -598,17 +746,17 @@ def fair_for(k, fair, sig):
     mk, name, point, player = k
     if mk.startswith("player"):
         return prop_fair(k, fair)
-    s = (sig or {}).get(SIG_KEY.get(mk, ""))
+    s = (sig or {}).get(sig_key(mk))
     if point is None or not s:
         return None
     anchors = []
     for (m2, n2, p2, pl2), (p, fs) in fair.items():
         if m2 != mk or p2 is None:
             continue
-        if mk == "spreads":
+        if mk.startswith("spreads"):
             mu = -p2 + s * N.inv_cdf(p)          # expected margin for team n2
             anchors.append((mu if n2 == name else -mu, fs))
-        elif mk == "totals" or (mk == "team_totals" and pl2 == player):
+        elif mk.startswith("totals") or (mk == "team_totals" and pl2 == player):
             mu = p2 + s * N.inv_cdf(p) if n2 == "Over" else p2 - s * N.inv_cdf(p)
             anchors.append((mu, fs))
     if not anchors:
@@ -616,10 +764,10 @@ def fair_for(k, fair, sig):
     if any(fs for _, fs in anchors):
         anchors = [a for a in anchors if a[1]]
     mu = sum(a[0] for a in anchors) / len(anchors)
-    thr = -point if mk == "spreads" else point
+    thr = -point if mk.startswith("spreads") else point
     if abs(thr - mu) > LADDER_MAX_SIGMA * s:
         return None
-    if mk == "spreads" or name == "Over":
+    if mk.startswith("spreads") or name == "Over":
         prob = 1 - N.cdf((thr - mu) / s)
     else:
         prob = N.cdf((thr - mu) / s)
@@ -628,6 +776,10 @@ def fair_for(k, fair, sig):
 
 MKT_NAME = {"h2h": "ML", "h2h_h1": "1H", "spreads": "spreads", "totals": "totals",
             "team_totals": "team totals"}
+for _p in PERIODS:
+    MKT_NAME.setdefault(f"h2h_{_p}", f"{PERIOD_NAME[_p]} ML")
+    MKT_NAME[f"spreads_{_p}"] = f"{PERIOD_NAME[_p]} spreads"
+    MKT_NAME[f"totals_{_p}"] = f"{PERIOD_NAME[_p]} totals"
 
 
 def seg_of(sport, tier, market, modeled=False):
@@ -671,15 +823,19 @@ def grade(p, from_sharp, odds, move):
 
 def label(k):
     mk, name, point, player = k
+    if mk == "player_1st_td":
+        return f"{player} first TD ({name})"
     if mk.startswith("player"):
         return f"{player} {name} {point:g} {STAT.get(mk, mk)}"
     if mk == "team_totals":
         return f"{player} Team Total {name} {point:g}"
     if mk.startswith("h2h"):
         return f"{name} {MLABEL.get(mk, mk)}"
+    per = mk.partition("_")[2]
+    pre = f"{PERIOD_NAME[per]} " if per in PERIOD_NAME else ""
     if mk.startswith("spreads"):
-        return f"{name} {fmt(point)}"
-    return f"{name} {point:g}"
+        return f"{pre}{name} {fmt(point)}"
+    return f"{pre}{name} {point:g}"
 
 
 # ---------------------------- alerts / log ----------------------------
@@ -1021,8 +1177,9 @@ def recap(rows, state, now, force=False):
 
 # ---------------------------- main pass ----------------------------
 # ---------------------------- situation context (free ESPN data) ----------------------------
-ESPN = {"basketball_nba": "basketball/nba", "americanfootball_nfl": "football/nfl"}
-CTX_DAYS = {"basketball_nba": 10, "americanfootball_nfl": 15}
+ESPN = {"basketball_nba": "basketball/nba", "americanfootball_nfl": "football/nfl",
+        "icehockey_nhl": "hockey/nhl"}
+CTX_DAYS = {"basketball_nba": 10, "americanfootball_nfl": 15, "icehockey_nhl": 10}
 
 
 def nick(team):
@@ -1265,7 +1422,7 @@ def game_context(g, sport, ctx, start, now):
 def bet_tags(k, st, home, away):
     """Tags from the bet's point of view: 'us:B2B', 'opp:hot', 'total:B2B game'..."""
     mk, name, _, player = k
-    us = name if mk in ("h2h", "h2h_h1", "spreads") else player if mk == "team_totals" else None
+    us = name if mk.startswith(("h2h", "spreads")) else player if mk == "team_totals" else None
     tags = []
     if us in st:
         opp = away if us == home else home
@@ -1298,6 +1455,8 @@ def process_game(g, sport, cfg, kal, rows, state, now, hits, pool=None, ctx=None
 
     props = []
     for k, (p, from_sharp) in sorted(fair.items(), key=lambda x: (x[0][0], x[0][3], -x[1][0])):
+        if k not in prices:
+            continue          # e.g. first-TD "No" side: Kalshi-only, no sportsbook price
         fk = f"{g['id']}|{k}"
         first = state["first"].setdefault(fk, p)
         last = state["last"].get(fk, p)
@@ -1341,7 +1500,14 @@ def process_game(g, sport, cfg, kal, rows, state, now, hits, pool=None, ctx=None
     # Kalshi: winners + spread/total/team-total ladders
     kshow, know, top = [], {}, None
     for k, a, lab in kalshi_contracts(kal, g, start):
-        if k[0].startswith("player"):
+        per = k[0].partition("_")[2]
+        if per in PERIODS and per not in (cfg.get("kalshi_periods") or ()):
+            continue                      # period not turned on for this sport
+        if k[0] == "player_1st_td":
+            k = resolve_player(k, fair)
+            if not k:
+                continue
+        elif k[0].startswith("player"):
             k = resolve_player(k, fair)   # Kalshi name -> sportsbook name
             if not k:
                 continue                  # no sportsbook line for this player yet
@@ -1356,9 +1522,15 @@ def process_game(g, sport, cfg, kal, rows, state, now, hits, pool=None, ctx=None
         if not f:
             continue
         p, from_sharp, modeled = f
+        tie = period_tie(sport, k[0])
+        if tie is None:
+            continue                      # NFL quarter/half winners: too many ties to price
+        p *= 1 - tie
         cost = kalshi_cost(a)
         ev = p / cost - 1
-        if k[0].startswith("player"):
+        if k[0] == "player_1st_td":
+            need = FIRST_TD_MIN_EV
+        elif k[0].startswith("player"):
             need = (PROP_MODEL_EV if modeled else KALSHI_MIN_EV) + (0 if from_sharp else NO_SHARP_PENALTY)
         else:
             need = (cfg.get("model_ev", 0.04) if modeled
@@ -1394,6 +1566,8 @@ def process_game(g, sport, cfg, kal, rows, state, now, hits, pool=None, ctx=None
     for r in rows:
         if r["event_id"] == g["id"]:
             f = fair_for(row_key(r), fair, sig)
+            if f and r.get("book") == "kalshi" and period_tie(sport, r["market"]):
+                f = (f[0] * (1 - period_tie(sport, r["market"])),) + tuple(f[1:])
             if f:
                 r["close_fair_prob"] = f"{f[0]:.4f}"
                 r["clv"] = f"{f[0] * dec(float(r['odds'])) - 1:.4f}"
@@ -1444,7 +1618,7 @@ def fire(h, rows, now):
 
 
 def build_combo(pool, state, rows, now):
-    """Pick the best Kalshi leg from each of 3 different games (different games =
+    """Pick the best Kalshi leg from each of COMBO_LEGS different games (different games =
     independent, so the fair price is just the legs multiplied together) and say
     the most you should pay for that Combo."""
     if not COMBO_ON or not pool:
@@ -1479,7 +1653,7 @@ def build_combo(pool, state, rows, now):
     stake = stake_for(p, odds)
     lines = "\n".join(f"{i}) {l['lab']}  [{l['game']}, {l['when']}]"
                       for i, l in enumerate(legs, 1))
-    notify("COMBO", f"3-LEG COMBO: fair {p:.1%} ({fmt(to_american(p))}) - pay {maxc*100:.0f}c or less",
+    notify("COMBO", f"{COMBO_LEGS}-LEG COMBO: fair {p:.1%} ({fmt(to_american(p))}) - pay {maxc*100:.0f}c or less",
            f"{lines}\n\nBuild this as a Combo on Kalshi. Only accept a quote of "
            f"{maxc*100:.0f}c or less (fair {p*100:.1f}c, {COMBO_MIN_EV:.0%} edge after fees). "
            f"Quoted higher? Skip it.\nHits about {p:.0%} of the time.\nPaper stake: ${stake}")
@@ -1683,9 +1857,19 @@ def run_pass():
         for g in sorted(games, key=lambda g: g["commence_time"]):
             start = parse_t(g["commence_time"])
             next_tip = start if next_tip is None else min(next_tip, start)
-            if extra and start - now <= timedelta(hours=NEAR_TIP_HOURS):
+            gextra = extra
+            if ((cfg.get("kalshi_periods") or cfg.get("first_td")) and KALSHI_ONLY and start - now <= timedelta(hours=NEAR_TIP_HOURS)
+                    and not over_budget(state, left, now)):
+                # only buy quarter/half odds for markets Kalshi lists for this game
+                allowed = cfg.get("kalshi_periods") or ()
+                pm = sorted({k[0] for k, _, _ in kalshi_contracts(kal, g, start)
+                             if (k[0].partition("_")[2] in allowed
+                                 and period_tie(sport, k[0]) is not None)
+                             or k[0] == "player_1st_td"})
+                gextra = ",".join(x for x in [extra] + pm if x)
+            if gextra and start - now <= timedelta(hours=NEAR_TIP_HOURS):
                 try:
-                    data, l2 = fetch_extra(sport, g["id"], extra, now)
+                    data, l2 = fetch_extra(sport, g["id"], gextra, now)
                     left = l2 or left
                     merge_books(g, data)
                 except Exception as e:
@@ -1863,7 +2047,7 @@ def backtest(sport, days):
                 print("  no final scores for 3 days - stopping before spending credits")
                 break
             continue
-        hour = 16 if (nfl and d.weekday() in (5, 6)) else 22
+        hour = 16 if ((nfl or sport == "icehockey_nhl") and d.weekday() in (5, 6)) else 22
         snap = datetime(d.year, d.month, d.day, hour, tzinfo=timezone.utc)
         q = urllib.parse.urlencode({
             "apiKey": ODDS_API_KEY, "bookmakers": BOOKMAKERS, "markets": "h2h,spreads,totals",
@@ -1977,6 +2161,20 @@ def kalshi_debug():
     """Print raw Kalshi fields so we can see how contracts are worded/priced."""
     st = {}
     for sport, cfg in SPORTS.items():
+        if cfg.get("kalshi_prefix"):
+            pf = period_series(cfg["kalshi_prefix"], st)
+            print(f"\n##### {sport} quarter/period/first-TD series found: "
+                  f"{pf or 'NONE (checked inside game markets too)'}")
+            for series, kind, per in pf[:3]:
+                try:
+                    evs = kalshi_events(series)
+                    print(f"  {series} ({kind} {per}): {len(evs)} open events")
+                    for ev in evs[:1]:
+                        for m in (ev.get("markets") or [])[:2]:
+                            print(f"    - {ev.get('title')} | yes_sub='{m.get('yes_sub_title')}'"
+                                  f" title='{m.get('title')}'")
+                except Exception as e:
+                    print(f"  {series}: ERROR {e}")
         if cfg.get("kalshi_props"):
             found = prop_series(cfg["kalshi_props"], st)
             print(f"\n##### {sport} player-prop series found: {found or 'NONE'}")
@@ -2073,7 +2271,8 @@ if __name__ == "__main__":
     bt = next((a for a in sys.argv if a.startswith("--backtest")), None)
     if bt:   # --backtest, --backtest-nfl, --backtest-nba-60
         bits = bt.split("-")[3:]
-        sp = "americanfootball_nfl" if "nfl" in bits else "basketball_nba"
+        sp = ("americanfootball_nfl" if "nfl" in bits else
+              "icehockey_nhl" if "nhl" in bits else "basketball_nba")
         nd = next((int(b) for b in bits if b.isdigit()), 30)
         if ODDS_API_KEY.startswith("PASTE"):
             sys.exit("Missing ODDS_API_KEY.")
@@ -2096,6 +2295,12 @@ if __name__ == "__main__":
         save_state(st, set(st["alerted"]))
     elif "--once" in sys.argv:
         run_pass()
+    elif os.environ.get("GITHUB_ACTIONS"):
+        # unknown mode typed in "Run workflow": never loop forever in the cloud
+        print(f"Unknown mode {sys.argv[1:]} - running the normal cloud check instead. "
+              "Valid modes: cloud, kalshi-debug, report, recap, dashboard, test-alert, "
+              "backtest, backtest-nba-60, backtest-nfl-30, backtest-nhl-30")
+        cloud()
     else:
         bursts = 0
         while True:
