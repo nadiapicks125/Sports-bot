@@ -1173,6 +1173,81 @@ def team_status(sport, team, ctx, start, now):
     return {"rest": rest, "labels": labels, "form": f"{w}-{len(f5) - w}" if f5 else ""}
 
 
+# ---------------------------- TOP PLAYERS (props) ----------------------------
+# Props only for each team's top 2 players, ranked by their sportsbook line
+# (NBA: points line, NFL: receptions/yards line). Team comes from ESPN rosters.
+PROP_TOP_N = 2
+PROP_RANK_BY = {"basketball_nba": ("player_points",),
+                "americanfootball_nfl": ("player_receptions", "player_reception_yds",
+                                         "player_rush_yds", "player_pass_yds")}
+
+
+def _walk(node, fn):
+    if isinstance(node, dict):
+        fn(node)
+        for x in node.values():
+            _walk(x, fn)
+    elif isinstance(node, list):
+        for x in node:
+            _walk(x, fn)
+
+
+def team_roster(sport, team, state):
+    """Normalized player names on a team today (ESPN), cached for the day."""
+    day = datetime.now(timezone.utc).date().isoformat()
+    rc = state.get("rosters") or {}
+    if rc.get("day") != day:
+        rc = {"day": day, "ids": {}, "teams": {}}
+        state["rosters"] = rc
+    key = f"{sport}|{nick(team)}"
+    if key in rc["teams"]:
+        return rc["teams"][key]
+    try:
+        if sport not in rc["ids"]:
+            data, _ = http_json(f"https://site.api.espn.com/apis/site/v2/sports/{ESPN[sport]}/teams")
+            ids = {}
+            _walk(data, lambda d: ids.__setitem__(nick(d["displayName"]), str(d["id"]))
+                  if d.get("id") and d.get("displayName") and d.get("abbreviation") else None)
+            rc["ids"][sport] = ids
+        tid = rc["ids"][sport].get(nick(team))
+        if not tid:
+            return None
+        data, _ = http_json(f"https://site.api.espn.com/apis/site/v2/sports/{ESPN[sport]}"
+                            f"/teams/{tid}/roster")
+        names = set()
+        _walk(data, lambda d: names.add(norm_name(d.get("fullName") or d.get("displayName")))
+              if (d.get("fullName") or d.get("displayName")) and ("jersey" in d or "position" in d)
+              else None)
+        names.discard("")
+        rc["teams"][key] = sorted(names) if len(names) >= 5 else None
+    except Exception as e:
+        print(f"  (roster for {team} unavailable: {e})")
+        rc["teams"][key] = None
+    return rc["teams"][key]
+
+
+def top_players(g, sport, fair, state):
+    """Set of sportsbook player names allowed for props in this game."""
+    line = {}
+    for mk in PROP_RANK_BY.get(sport, ()):
+        for (m2, side, pt, pl), _ in fair.items():
+            if m2 == mk and pl and pt is not None and pl not in line:
+                line[pl] = pt
+        if line:
+            break
+    if not line:
+        return set()
+    ranked = sorted(line, key=lambda p: -line[p])
+    rosters = {t: set(team_roster(sport, t, state) or []) for t in (g["home_team"], g["away_team"])}
+    if not all(rosters.values()):          # no roster data: top 2N in the whole game
+        return set(ranked[:PROP_TOP_N * 2])
+    keep = set()
+    for names in rosters.values():
+        keep |= set([p for p in ranked if norm_name(p) in names][:PROP_TOP_N])
+    return keep
+
+
+
 def game_context(g, sport, ctx, start, now):
     """(one-line summary, {team: status}) for a game."""
     st = {t: team_status(sport, t, ctx, start, now) for t in (g["away_team"], g["home_team"])}
@@ -1264,12 +1339,18 @@ def process_game(g, sport, cfg, kal, rows, state, now, hits, pool=None, ctx=None
                 print(line)
 
     # Kalshi: winners + spread/total/team-total ladders
-    kshow, know = [], {}
+    kshow, know, top = [], {}, None
     for k, a, lab in kalshi_contracts(kal, g, start):
         if k[0].startswith("player"):
             k = resolve_player(k, fair)   # Kalshi name -> sportsbook name
             if not k:
                 continue                  # no sportsbook line for this player yet
+            if top is None:
+                top = top_players(g, sport, fair, state)
+                if top:
+                    print(f"    props limited to: {', '.join(sorted(top))}")
+            if k[3] not in top:
+                continue                  # not one of his team's top 2
         know[k] = a
         f = fair_for(k, fair, sig)
         if not f:
