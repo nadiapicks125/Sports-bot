@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-SHARP SPORTS BOT v4 - NBA + NFL + NHL (PAPER MODE)
+SHARP SPORTS BOT v5 - NBA, NFL, NHL (PAPER MODE)
 
 Fair price = Pinnacle with the vig removed (power method). Every sportsbook
 line AND every Kalshi contract is compared to it.
@@ -51,42 +51,25 @@ NTFY_TOPIC   = _read("ntfy_topic.txt", "PASTE_YOUR_TOPIC")
 # props  = star player props, per game near start (the expensive part)
 # Set "props": "" to turn props off for a sport and save credits.
 SPORTS = {
+    # Game lines only: full-game moneyline, spread and total on Kalshi.
     "basketball_nba": {
-        "game": "h2h,spreads,totals", "period": "h2h_h1,team_totals",
-        "props": "player_points,player_rebounds,player_assists,player_threes",
-        "kalshi_props": "KXNBA",    # auto-finds Kalshi's NBA player-prop series
-        "kalshi": {"h2h": "KXNBAGAME", "spread": "KXNBASPREAD",
-                   "total": "KXNBATOTAL", "team_total": "KXNBATEAMTOTAL"},
-        "sigma": {"spread": 12.5, "total": 18.0, "team_total": 11.5,
-                  "spread_q": 6.5, "total_q": 9.0, "spread_h": 9.0, "total_h": 13.0},
-        "kalshi_periods": ("q1",),  # NBA: 1st quarter only
-        "kalshi_prefix": "KXNBA",
+        "game": "h2h,spreads,totals",
+        "kalshi": {"h2h": "KXNBAGAME", "spread": "KXNBASPREAD", "total": "KXNBATOTAL"},
+        "sigma": {"spread": 12.5, "total": 18.0},
         "model_ev": 0.05},   # alt lines priced by model: demand 5%
     "americanfootball_nfl": {
-        "game": "h2h,spreads,totals", "period": "h2h_h1,team_totals",
-        "props": "player_pass_yds,player_rush_yds,player_reception_yds,player_receptions",
-        "kalshi_props": "KXNFL",    # auto-finds Kalshi's NFL player-prop series
-        "kalshi": {"h2h": "KXNFLGAME", "spread": "KXNFLSPREAD",
-                   "total": "KXNFLTOTAL", "team_total": "KXNFLTEAMTOTAL"},
-        # No model for NFL: final margins pile up on 3 and 7, so a smooth model
-        # misprices alt lines badly. NFL Kalshi lines are only compared when
-        # they exactly match a real sharp line.
+        "game": "h2h,spreads,totals",
+        "kalshi": {"h2h": "KXNFLGAME", "spread": "KXNFLSPREAD", "total": "KXNFLTOTAL"},
+        # No model for NFL: margins pile up on 3 and 7 -> exact lines only.
         "sigma": {},
-        "kalshi_periods": ("q1",),  # NFL: 1st quarter spread/total (winner ties too often)
-        "kalshi_prefix": "KXNFL",
-        "first_td": True,           # first touchdown scorer
         "model_ev": 0.06},
     "icehockey_nhl": {
-        "game": "h2h,spreads,totals", "period": "",   # no props, no extras
+        "game": "h2h,spreads,totals",
         "kalshi": {"h2h": "KXNHLGAME", "spread": "KXNHLSPREAD", "total": "KXNHLTOTAL"},
-        "kalshi_periods": ("p1", "p2", "p3"),   # NHL periods: totals/puck lines
+        "kalshi_periods": ("p1", "p2", "p3"),   # NHL period totals / puck lines
         "kalshi_prefix": "KXNHL",
-        # No model: hockey scores are low and lumpy, so only exact lines are compared.
-        "sigma": {},
+        "sigma": {},          # hockey: exact lines only
         "model_ev": 0.05},
-    # Remove the # to turn college back on:
-    # "basketball_ncaab": {"game": "h2h,spreads,totals"},
-    # "americanfootball_ncaaf": {"game": "h2h,spreads,totals"},
 }
 
 BOOKMAKERS = ("pinnacle,draftkings,fanduel,betmgm,williamhill_us,betrivers,"
@@ -129,8 +112,9 @@ KALSHI_FEE       = 0.07
 COMBO_ON        = True
 COMBO_LEGS      = 2
 COMBO_MIN_EV    = 0.05   # only take a combo quote 5%+ below its fair price
-COMBO_LEG_MIN_P = 0.50   # each leg at least a coin flip...
-COMBO_LEG_MAX_P = 0.80   # ...but not a heavy favorite (adds little payout)
+COMBO_LEG_MIN_P = 0.35   # legs can be small dogs...
+COMBO_LEG_MAX_P = 0.75   # ...but not heavy favorites (adds little payout)
+COMBO_MIN_ODDS  = 250    # only send combos that pay +250 or more
 COMBO_HOURS     = 3      # send when the first leg starts within this many hours
 COMBO_PER_DAY   = 2
 LADDER_MAX_SIGMA = 0.8    # only model Kalshi alt lines near the main line
@@ -400,7 +384,8 @@ def period_series(prefix, state):
 
 def load_kalshi(cfg, state=None):
     out, counts = [], {}
-    todo = [(kind, series, None, None) for kind, series in (cfg.get("kalshi") or {}).items()]
+    todo = [(kind, se, None, None) for kind, series in (cfg.get("kalshi") or {}).items()
+            for se in (series if isinstance(series, (tuple, list)) else (series,))]
     if cfg.get("kalshi_props") and state is not None:
         todo += [("prop", s, mk, None) for s, mk in prop_series(cfg["kalshi_props"], state)]
     if (cfg.get("kalshi_periods") or cfg.get("first_td")) and cfg.get("kalshi_prefix") and state is not None:
@@ -562,7 +547,9 @@ def kalshi_contracts(kal, g, start):
             pairs = []
             if ev["kind"] == "h2h":
                 t = which_team(txt, home, away)
-                if t and "tie" not in low:
+                if per is None and re.search(r"\b(tie|draw)\b", low) and not t:
+                    pairs = [(("h2h", "Draw", None, ""), yes, "Draw")]
+                elif t and "tie" not in low:
                     pairs = [(("h2h" + sfx, t, None, ""), yes,
                               f"{t} to win {PERIOD_NAME[per]}" if per else f"{t} to win")]
             elif ev["kind"] == "spread":
@@ -783,7 +770,8 @@ for _p in PERIODS:
 
 
 def seg_of(sport, tier, market, modeled=False):
-    s = (sport or "").split("_")[-1].upper()
+    s = ("TENNIS" if (sport or "").startswith("tennis") else
+         (sport or "").split("_")[-1].upper())
     m = (f"props {STAT.get(market, '')}".strip() if market.startswith("player")
          else MKT_NAME.get(market, market))
     return f"{s} {tier} {m}{' model' if modeled else ''}"
@@ -904,8 +892,12 @@ def grade_row(r, sc, g):
     pt = float(r["point"]) if r.get("point") else None
     home, away = g["home_team"], g["away_team"]
     opp = away if name == home else home
-    if mk == "h2h":
+    if mk == "h2h" and name == "Draw":
+        d = 1 if sc[home] == sc[away] else -1
+    elif mk == "h2h":
         d = sc[name] - sc[opp]
+        if d == 0 and (r.get("sport") or "").startswith("soccer"):
+            d = -1                     # 3-way: a draw loses a team bet
     elif mk == "spreads":
         d = sc[name] + pt - sc[opp]
     elif mk == "totals":
@@ -1627,29 +1619,37 @@ def build_combo(pool, state, rows, now):
     for c in pool:
         if c["start"] > now and (c["eid"] not in best or c["ev"] > best[c["eid"]]["ev"]):
             best[c["eid"]] = c
-    legs = sorted(best.values(), key=lambda c: -c["ev"])[:COMBO_LEGS]
-    if len(legs) < COMBO_LEGS:
-        return
-    if min(l["start"] for l in legs) - now > timedelta(hours=COMBO_HOURS):
-        return
     day = now.astimezone().date().isoformat()
     sent = state.setdefault("combos", {})
     if len(sent.get(day, [])) >= COMBO_PER_DAY:
         return
-    key = "|".join(sorted(f"{l['eid']}~{l['k']}" for l in legs))
-    if any(key in v for v in sent.values()):
+    import itertools
+    cands = sorted(best.values(), key=lambda c: -c["ev"])[:10]
+    pick = None
+    for legs in sorted(itertools.combinations(cands, COMBO_LEGS),
+                       key=lambda ls: -sum(l["ev"] for l in ls)):
+        if min(l["start"] for l in legs) - now > timedelta(hours=COMBO_HOURS):
+            continue
+        key = "|".join(sorted(f"{l['eid']}~{l['k']}" for l in legs))
+        if any(key in v for v in sent.values()):
+            continue
+        p = 1.0
+        for l in legs:
+            p *= l["p"]
+        target = p / (1 + COMBO_MIN_EV)           # most you should pay incl. fees
+        a = target
+        for _ in range(30):
+            a = target - KALSHI_FEE * a * (1 - a)
+        maxc = int(a * 100) / 100
+        if maxc < 0.03:
+            continue
+        odds = to_american(kalshi_cost(maxc))
+        if odds >= COMBO_MIN_ODDS:                # pays +250 or better
+            pick = (legs, key, p, maxc, odds)
+            break
+    if not pick:
         return
-    p = 1.0
-    for l in legs:
-        p *= l["p"]
-    target = p / (1 + COMBO_MIN_EV)           # most you should pay incl. fees
-    a = target
-    for _ in range(30):
-        a = target - KALSHI_FEE * a * (1 - a)
-    maxc = int(a * 100) / 100
-    if maxc < 0.03:
-        return
-    odds = to_american(kalshi_cost(maxc))
+    legs, key, p, maxc, odds = pick
     stake = stake_for(p, odds)
     lines = "\n".join(f"{i}) {l['lab']}  [{l['game']}, {l['when']}]"
                       for i, l in enumerate(legs, 1))
@@ -1661,7 +1661,8 @@ def build_combo(pool, state, rows, now):
     for d in sorted(sent)[:-14]:
         del sent[d]
     rows.append({"logged_at": now.isoformat(timespec="minutes"), "tier": "COMBO",
-                 "sport": "+".join(sorted({l["sport"].split("_")[-1] for l in legs})),
+                 "sport": "+".join(sorted({"tennis" if l["sport"].startswith("tennis")
+                                           else l["sport"].split("_")[-1] for l in legs})),
                  "event_id": "combo", "game": " / ".join(l["game"] for l in legs),
                  "commence": max(l["commence"] for l in legs), "market": "combo",
                  "name": " + ".join(l["lab"] for l in legs), "point": "", "player": "",
@@ -1820,6 +1821,56 @@ def send_dashboard(rows, state, now):
         print("dashboard send failed:", e)
 
 
+def active_keys(prefix, state, now):
+    """Odds API sport keys live right now that start with prefix (free call, hourly)."""
+    c = state.setdefault("active_keys", {})
+    hit = c.get(prefix)
+    if hit and now.timestamp() - hit["t"] < 3600:
+        return hit["keys"]
+    try:
+        data, _ = http_json(f"{ODDS}?apiKey={ODDS_API_KEY}")
+        keys = [x["key"] for x in data if x.get("key", "").startswith(prefix)
+                and x.get("active") and not x.get("has_outrights")]
+    except Exception as e:
+        print(f"  ({prefix} list unavailable: {e})")
+        keys = (hit or {}).get("keys", [])
+    c[prefix] = {"t": now.timestamp(), "keys": keys}
+    return keys
+
+
+SOON_HOURS = 6   # soccer/tennis: only buy odds when a match starts within this window
+
+
+def starts_soon(sport, now):
+    """Free check (the events list costs no credits): any match in the next SOON_HOURS?"""
+    try:
+        q = urllib.parse.urlencode({"apiKey": ODDS_API_KEY, "commenceTimeFrom": iso(now),
+                                    "commenceTimeTo": iso(now + timedelta(hours=SOON_HOURS))})
+        data, _ = http_json(f"{ODDS}/{sport}/events?{q}")
+        return bool(data)
+    except Exception as e:
+        print(f"  {sport}: events list unavailable ({e})")
+        return False
+
+
+def sport_list(state, now):
+    """(odds_api_key, cfg) pairs to check this pass. Soccer/tennis are checked at most
+    every `every_min` minutes (they're many leagues/tournaments - saves credits)."""
+    out, last = [], state.setdefault("last_fetch", {})
+    for name, cfg in SPORTS.items():
+        if cfg.get("every_min"):
+            due = now.timestamp() - last.get(name, 0) >= cfg["every_min"] * 60 - 30
+            if not due:
+                continue
+            last[name] = now.timestamp()
+        if cfg.get("odds_prefix"):
+            keys = active_keys(cfg["odds_prefix"], state, now)
+        else:
+            keys = cfg.get("odds_keys") or (name,)
+        out += [(k, cfg) for k in keys]
+    return out
+
+
 def run_pass():
     state = load_state()
     alerted = set(state["alerted"])
@@ -1830,7 +1881,9 @@ def run_pass():
     next_tip, left, burst, hits, pool, board = None, None, False, [], [], []
     print(f"\n######## {now.astimezone():%a %I:%M %p} ########")
 
-    for sport, cfg in SPORTS.items():
+    for sport, cfg in sport_list(state, now):
+        if cfg.get("every_min") and not starts_soon(sport, now):
+            continue          # no match in the next few hours: don't pay for odds
         try:
             games, left = fetch_games(sport, cfg["game"], now)
         except Exception as e:
@@ -2192,7 +2245,8 @@ def kalshi_debug():
                               f" yes={m.get('yes_ask_dollars', m.get('yes_ask'))}"
                               f" no={m.get('no_ask_dollars', m.get('no_ask'))}")
     for sport, cfg in SPORTS.items():
-        for kind, series in (cfg.get("kalshi") or {}).items():
+        for kind, series in [(kd, se) for kd, sl in (cfg.get("kalshi") or {}).items()
+                             for se in (sl if isinstance(sl, (tuple, list)) else (sl,))]:
             try:
                 evs = kalshi_events(series)
             except Exception as e:
