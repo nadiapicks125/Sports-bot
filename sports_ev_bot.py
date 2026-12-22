@@ -109,11 +109,18 @@ KALSHI_MIN_EV    = 0.03   # Kalshi line that exactly matches a sharp line (3% be
 KALSHI_FEE       = 0.07
 
 # ---- 2-leg Kalshi Combos (parlays) ----
+# ---- UNDERDOG MODE ("the dog guy") ----
+# Only bet underdogs with value: moneyline dogs (fair win chance under 50%) and
+# teams getting points on the spread / puck line. Totals and favorites are skipped.
+DOG_ONLY        = True
+DOG_MIN_P       = 0.15   # skip extreme longshots (under 15% to win): too swingy
+LONGSHOT_P      = 0.30   # dogs under 30% get the LONGSHOT tag
+
 COMBO_ON        = True
 COMBO_LEGS      = 2
 COMBO_MIN_EV    = 0.05   # only take a combo quote 5%+ below its fair price
-COMBO_LEG_MIN_P = 0.35   # legs can be small dogs...
-COMBO_LEG_MAX_P = 0.75   # ...but not heavy favorites (adds little payout)
+COMBO_LEG_MIN_P = 0.30   # dog legs only (with DOG_ONLY on)...
+COMBO_LEG_MAX_P = 0.75   # ...up to slight favorites when dog mode is off
 COMBO_MIN_ODDS  = 250    # only send combos that pay +250 or more
 COMBO_HOURS     = 3      # send when the first leg starts within this many hours
 COMBO_PER_DAY   = 2
@@ -1518,6 +1525,8 @@ def process_game(g, sport, cfg, kal, rows, state, now, hits, pool=None, ctx=None
         if tie is None:
             continue                      # NFL quarter/half winners: too many ties to price
         p *= 1 - tie
+        if DOG_ONLY and not is_dog(k, p, fair):
+            continue                      # dog mode: favorites and totals skipped
         cost = kalshi_cost(a)
         ev = p / cost - 1
         if k[0] == "player_1st_td":
@@ -1580,9 +1589,13 @@ def fire(h, rows, now):
            "KALSHI": "Kalshi contract cheaper than fair after fees."}[h["tier"]]
     src = "Pinnacle" if h["sharp"] else "book consensus"
     if h["tier"] == "KALSHI":
-        title = f"KALSHI: {h['klabel']} @ {h['kprice']*100:.0f}c ({h['ev']:+.1%})"
+        title = f"{dog_tag(h)}KALSHI: {h['klabel']} @ {h['kprice']*100:.0f}c ({h['ev']:+.1%})"
         body = (f"{h['game']} - {h['when']}\nBuy on Kalshi with a LIMIT order at "
                 f"{h['kprice']*100:.0f}c or less.\n{why}\nFair: {h['p']*100:.1f}c via {src}")
+        if DOG_ONLY:
+            pays = to_american(kalshi_cost(h["kprice"]))
+            body += (f"\nPays {fmt(pays)} - wins about {h['p']:.0%} of the time. "
+                     f"Expect losing streaks; the edge shows up over many bets.")
     else:
         title = f"{h['tier']}: {label(k)} {fmt(h['odds'])} ({h['ev']:+.1%})"
         body = (f"{h['game']} - {h['when']}\nBet at: {h['book']}\n{why}\n"
@@ -1607,6 +1620,34 @@ def fire(h, rows, now):
                  "k_entry": f"{h['kprice']:.2f}" if h.get("kprice") else "",
                  "modeled": "Y" if h.get("modeled") else "N",
                  "tags": ";".join(h.get("tags") or [])})
+
+
+DOG_SPREAD_MAX_P = 0.75   # +points bets safer than this aren't "dog" bets
+
+
+def is_dog(k, p, fair=None):
+    """Underdog side? Moneyline under 50% to win, or the moneyline underdog getting
+    points on the spread / puck line (not huge cushions that win 80%+ of the time)."""
+    mk, team, point, _ = k
+    if p < DOG_MIN_P:
+        return False
+    if mk.startswith("h2h"):
+        return p < 0.5 and team != "Draw"
+    if mk.startswith("spreads"):
+        if point is None or point <= 0 or p > DOG_SPREAD_MAX_P:
+            return False
+        ml = (fair or {}).get(("h2h", team, None, ""))
+        return ml is None or ml[0] < 0.5
+    return False
+
+
+def dog_tag(h):
+    """Title tag for underdog alerts."""
+    if not DOG_ONLY:
+        return ""
+    if h["k"][0].startswith("h2h"):
+        return "LONGSHOT DOG " if h["p"] < LONGSHOT_P else "DOG "
+    return "DOG +PTS "
 
 
 def build_combo(pool, state, rows, now):
@@ -1653,7 +1694,7 @@ def build_combo(pool, state, rows, now):
     stake = stake_for(p, odds)
     lines = "\n".join(f"{i}) {l['lab']}  [{l['game']}, {l['when']}]"
                       for i, l in enumerate(legs, 1))
-    notify("COMBO", f"{COMBO_LEGS}-LEG COMBO: fair {p:.1%} ({fmt(to_american(p))}) - pay {maxc*100:.0f}c or less",
+    notify("COMBO", f"{'DOG ' if DOG_ONLY else ''}{COMBO_LEGS}-LEG COMBO: fair {p:.1%} ({fmt(to_american(p))}) - pay {maxc*100:.0f}c or less",
            f"{lines}\n\nBuild this as a Combo on Kalshi. Only accept a quote of "
            f"{maxc*100:.0f}c or less (fair {p*100:.1f}c, {COMBO_MIN_EV:.0%} edge after fees). "
            f"Quoted higher? Skip it.\nHits about {p:.0%} of the time.\nPaper stake: ${stake}")
